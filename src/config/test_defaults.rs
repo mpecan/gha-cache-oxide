@@ -7,7 +7,7 @@
 
 use std::str::FromStr;
 
-use super::{AppConfig, DbConfig, LogFormat, StorageConfig};
+use super::{AppConfig, DbConfig, LogFormat, ServiceProfile, StorageConfig, TokenConfig};
 
 impl AppConfig {
     /// Build an `AppConfig` with sensible defaults for in-process tests.
@@ -38,7 +38,7 @@ impl AppConfig {
     ///
     /// # Panics
     ///
-    /// Never. The five `expect`s (`Url::parse` × 2, `cron::Schedule::from_str`
+    /// Never. The six `expect`s (`Url::parse` × 2, `TokenConfig::github_default`, `cron::Schedule::from_str`
     /// × 3) cover hardcoded literals that have been verified to parse;
     /// clippy's `missing_panics_doc` requires the section even when
     /// the panic is statically unreachable.
@@ -46,6 +46,8 @@ impl AppConfig {
     #[must_use]
     pub fn test_defaults(storage: StorageConfig, database: DbConfig) -> Self {
         Self {
+            service_profile: ServiceProfile::Github,
+            token: TokenConfig::github_default().expect("hardcoded valid URL literal"),
             api_base_url: "http://localhost:3000"
                 .parse()
                 .expect("hardcoded valid URL literal"),

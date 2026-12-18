@@ -8,6 +8,7 @@
 pub mod db;
 mod env;
 pub mod error;
+mod profile;
 pub mod secret;
 pub mod storage;
 mod test_defaults;
@@ -16,9 +17,12 @@ mod test_defaults;
 mod app_config_tests;
 #[cfg(test)]
 mod env_test;
+#[cfg(test)]
+mod profile_env_tests;
 
 pub use db::{DbConfig, MysqlConfig, PostgresConfig};
 pub use error::ConfigError;
+pub use profile::{GITHUB_ISSUER, GITHUB_JWKS_URL, ServiceProfile, TokenConfig};
 pub use secret::Secret;
 pub use storage::StorageConfig;
 
@@ -29,6 +33,12 @@ use url::Url;
 /// proposal for easier review.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
+    /// Deployment profile (`SERVICE_PROFILE`, `github` default or
+    /// `eventemper`). See [`ServiceProfile`].
+    pub service_profile: ServiceProfile,
+    /// How protocol-call bearer tokens are verified (`TOKEN_ISSUER`,
+    /// `TOKEN_JWKS_URL`, `TOKEN_AUDIENCE`). See [`TokenConfig`].
+    pub token: TokenConfig,
     pub api_base_url: Url,
     pub port: u16,
     pub log_format: LogFormat,
@@ -107,7 +117,10 @@ impl AppConfig {
     /// See [`ConfigError`] — every variant names the specific env var that
     /// produced it so operators can fix the misconfiguration directly.
     pub fn from_env() -> Result<Self, ConfigError> {
-        Ok(Self {
+        let service_profile = profile::parse_service_profile()?;
+        let config = Self {
+            service_profile,
+            token: profile::parse_token_config(service_profile)?,
             api_base_url: env::required_url("API_BASE_URL")?,
             port: parse_port()?,
             log_format: parse_log_format()?,
@@ -141,7 +154,22 @@ impl AppConfig {
             forgejo_cache_secret: env::optional_secret("FORGEJO_CACHE_SECRET"),
             storage: StorageConfig::from_env()?,
             database: DbConfig::from_env()?,
-        })
+        };
+        profile::validate_profile(&profile::ProfileInputs {
+            profile: config.service_profile,
+            api_base_url: &config.api_base_url,
+            token_jwks_url: &config.token.jwks_url,
+            skip_token_validation: config.skip_token_validation,
+            enable_direct_downloads: config.enable_direct_downloads,
+            forgejo_cache_secret_set: config.forgejo_cache_secret.is_some(),
+        })?;
+        Ok(config)
+    }
+
+    /// True in the `eventemper` profile.
+    #[must_use]
+    pub fn is_eventemper(&self) -> bool {
+        self.service_profile == ServiceProfile::Eventemper
     }
 }
 

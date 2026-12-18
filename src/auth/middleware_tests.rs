@@ -631,3 +631,6 @@ async fn empty_ac_string_returns_401_as_invalid_json() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert!(json["message"].as_str().unwrap().contains("Invalid JSON"));
 }
+
+#[path = "middleware_eventemper_tests.rs"]
+mod eventemper;

@@ -423,6 +423,7 @@ mod tests {
     fn find_write_scope_picks_first_with_permission_gte_2() {
         let scope = CacheScope {
             repo_id: "1".into(),
+            task_id: None,
             scopes: vec![
                 ScopeEntry {
                     scope: "read".into(),
@@ -445,6 +446,7 @@ mod tests {
     fn find_write_scope_returns_none_when_all_read_only() {
         let scope = CacheScope {
             repo_id: "1".into(),
+            task_id: None,
             scopes: vec![ScopeEntry {
                 scope: "r".into(),
                 permission: 0,

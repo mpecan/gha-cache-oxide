@@ -76,3 +76,40 @@ pub fn service_unavailable_retry(msg: &str) -> Response {
     );
     resp
 }
+
+/// Stable refusal codes of the `eventemper` profile (Eventemper
+/// spec, `CacheService`). Each names one refusal across every surface
+/// so a client or operator can match on it rather than on the
+/// sentence.
+pub mod codes {
+    pub const SIGN_IN_REQUIRED: &str = "access.sign_in_required";
+    pub const NOT_FOUND: &str = "access.not_found";
+}
+
+/// JSON field a twirp refusal carries its stable code in, beside
+/// twirp's own `code` and `msg`, in the `eventemper` profile.
+pub const STABLE_CODE_FIELD: &str = "error_code";
+
+/// `eventemper`-profile refusal on a v1 or transfer path, or on a path
+/// the service does not serve: `{"code": <stable code>, "message": ...}`.
+pub fn stable_error(status: StatusCode, code: &str, message: &str) -> Response {
+    let body = Json(json!({ "code": code, "message": message }));
+    (status, body).into_response()
+}
+
+/// `eventemper`-profile refusal on a twirp path: twirp's own
+/// `{"code": <twirp code>, "msg": ...}` plus the stable code under
+/// [`STABLE_CODE_FIELD`].
+pub fn twirp_stable_error(
+    status: StatusCode,
+    twirp_code: &str,
+    stable_code: &str,
+    message: &str,
+) -> Response {
+    let body = Json(json!({
+        "code": twirp_code,
+        "msg": message,
+        STABLE_CODE_FIELD: stable_code,
+    }));
+    (status, body).into_response()
+}

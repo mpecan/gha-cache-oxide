@@ -102,13 +102,17 @@ pub fn build_app(state: AppState) -> Router {
             .nest(routes::forgejo::BASE_PATH, forgejo)
             .route("/metrics", get(metrics::handler));
     }
-    app
-        // Catch-all proxy to `DEFAULT_ACTIONS_RESULTS_URL` (issue #24,
-        // ports upstream `routes/[...path].ts`). Runs only for requests
-        // that don't match any explicit route above.
-        .fallback(routes::proxy::fallback)
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+    // Catch-all proxy to `DEFAULT_ACTIONS_RESULTS_URL` (issue #24,
+    // ports upstream `routes/[...path].ts`). Runs only for requests
+    // that don't match any explicit route above. The `eventemper`
+    // profile exposes no proxy to another service (Eventemper spec,
+    // `TransferAddresses`): unmatched paths answer 404 there.
+    let app = if state.config.is_eventemper() {
+        app.fallback(routes::proxy::not_found_fallback)
+    } else {
+        app.fallback(routes::proxy::fallback)
+    };
+    app.layer(TraceLayer::new_for_http()).with_state(state)
 }
 
 /// Initialises the global tracing subscriber.

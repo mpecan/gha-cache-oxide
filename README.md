@@ -50,6 +50,31 @@ Minimum required to boot:
 
 Optional knobs with defaults: `PORT` (3000), `LOG_FORMAT` (`text`/`json`, default `text`), `CACHE_CLEANUP_OLDER_THAN_DAYS` (90), `CACHE_CLEANUP_UNUSED_OLDER_THAN_DAYS` (unset), `CACHE_MAX_REPO_SIZE_GB` (unset), `DISABLE_CLEANUP_JOBS`, `CLEANUP_UPLOADS_SCHEDULE` (`*/5 * * * *`), `CLEANUP_HOURLY_SCHEDULE` (`0 * * * *`), `CLEANUP_DAILY_SCHEDULE` (`0 0 * * *`), `ENABLE_DIRECT_DOWNLOADS`, `SKIP_TOKEN_VALIDATION`, `MANAGEMENT_API_KEY`, `DEFAULT_ACTIONS_RESULTS_URL` (default `https://results-receiver.actions.githubusercontent.com`), `PROXY_MAX_REQUEST_BODY_BYTES` (default 16 MiB = `16777216`).
 
+### Service profile and cache-token verification
+
+| Var | Default | Notes |
+|---|---|---|
+| `SERVICE_PROFILE` | `github` | `github`: drop-in GitHub Actions cache, upstream parity. `eventemper`: companion cache service of an Eventemper forge, which mediates every cache call and mints a cache token per call. Any other value fails startup. |
+| `TOKEN_ISSUER` | `https://token.actions.githubusercontent.com` (github) | Required `iss` of the bearer token; when it overrides GitHub's issuer, a token without `iss` is refused. Required in the `eventemper` profile: the forge's cache-token issuer, `<forge URL>/api/v1/actions/cache`. |
+| `TOKEN_JWKS_URL` | `https://token.actions.githubusercontent.com/.well-known/jwks` (github) | Key set the token's `kid` is resolved against. Required in the `eventemper` profile: `<forge URL>/api/v1/actions/cache/jwks`. |
+| `TOKEN_AUDIENCE` | unset (github: `aud` not checked, as upstream) | Required `aud` of the token, compared exactly; when set in the `github` profile it is enforced there too, and a token without `aud` is refused. Required in the `eventemper` profile: the forge's `cache_service_url` as configured, without a final `/`. |
+
+In the `eventemper` profile every protocol call's token is verified
+(RS256 by `kid`; `iss`, `aud`, `exp` and `nbf` must all be present and
+valid) and must carry `ac`, `repository_id` and `task_id` (decimal
+text). Anything else, including the job's own runtime token, is
+refused `401` with the stable code `access.sign_in_required`. On twirp
+paths the refusal body keeps twirp's `{"code", "msg"}` and adds
+`"error_code": "<stable code>"`; elsewhere it is
+`{"code": "<stable code>", "message": "..."}`. The profile also
+refuses at startup, naming the variable: `SKIP_TOKEN_VALIDATION=true`,
+`ENABLE_DIRECT_DOWNLOADS=true`, a set `FORGEJO_CACHE_SECRET` (its v1
+routes collide with this profile's), and an `API_BASE_URL` or
+`TOKEN_JWKS_URL` that is not `https` unless its host is loopback
+(`localhost`, `127.0.0.0/8`, `[::1]`). In every profile the key-set
+fetch refuses a redirect from `https` to a non-`https` URL. The catch-all proxy to `DEFAULT_ACTIONS_RESULTS_URL` is off:
+unmatched paths answer `404` with `access.not_found`.
+
 The three `CLEANUP_*_SCHEDULE` knobs are cron expressions and default
 to upstream's `nitro.config.ts` cron lines verbatim — `*/5 * * * *`
 for `cleanup:uploads`, `0 * * * *` for `cleanup:parts` +

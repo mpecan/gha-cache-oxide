@@ -10,7 +10,7 @@ use crate::config::env_test::{set, with_env};
 
 /// Minimum valid env for `AppConfig::from_env()` to succeed.
 /// Individual tests layer additional overrides on top.
-fn minimal_env() -> Vec<(&'static str, Option<&'static str>)> {
+pub(super) fn minimal_env() -> Vec<(&'static str, Option<&'static str>)> {
     vec![
         ("API_BASE_URL", Some("http://localhost:3000")),
         ("PORT", None),
@@ -27,6 +27,11 @@ fn minimal_env() -> Vec<(&'static str, Option<&'static str>)> {
         ("MANAGEMENT_API_KEY", None),
         ("DEFAULT_ACTIONS_RESULTS_URL", None),
         ("PROXY_MAX_REQUEST_BODY_BYTES", None),
+        ("FORGEJO_CACHE_SECRET", None),
+        ("SERVICE_PROFILE", None),
+        ("TOKEN_ISSUER", None),
+        ("TOKEN_JWKS_URL", None),
+        ("TOKEN_AUDIENCE", None),
         ("STORAGE_DRIVER", Some("filesystem")),
         ("STORAGE_FILESYSTEM_PATH", Some("/tmp/gha")),
         ("DB_DRIVER", Some("sqlite")),

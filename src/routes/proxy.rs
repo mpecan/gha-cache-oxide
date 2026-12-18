@@ -57,8 +57,19 @@ use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::response::Response;
 use futures::TryStreamExt;
 
-use crate::routes::errors::error_response;
+use crate::routes::errors::{codes, error_response, stable_error};
 use crate::state::AppState;
+
+/// Fallback of the `eventemper` profile, where the proxy is off: every
+/// unmatched path answers 404 `access.not_found` and nothing is
+/// forwarded anywhere.
+pub async fn not_found_fallback() -> Response {
+    stable_error(
+        StatusCode::NOT_FOUND,
+        codes::NOT_FOUND,
+        "The service does not serve this path.",
+    )
+}
 
 pub async fn fallback(State(state): State<AppState>, req: Request<Body>) -> Response {
     let target_url = build_target_url(&state, &req);

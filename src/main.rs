@@ -60,7 +60,9 @@ async fn main() -> anyhow::Result<()> {
 
     // JWKS cache is lazy: first incoming request triggers the initial
     // fetch. Doing it here avoids blocking startup on an external host.
-    let jwks = Arc::new(JwksCache::new(Arc::new(HttpJwksFetcher::github_default())));
+    let fetcher =
+        HttpJwksFetcher::new(config.token.jwks_url.clone()).context("building JWKS client")?;
+    let jwks = Arc::new(JwksCache::new(Arc::new(fetcher)));
 
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     let state = AppState::new(db, storage, jwks, config);

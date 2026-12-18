@@ -40,6 +40,13 @@ pub enum ConfigError {
     )]
     PostgresConflict,
 
+    #[error("{var} is refused in SERVICE_PROFILE={profile}: {reason}")]
+    RefusedByProfile {
+        var: &'static str,
+        profile: &'static str,
+        reason: &'static str,
+    },
+
     #[error(
         "DB_MYSQL_URL is mutually exclusive with DB_MYSQL_{{HOST,PORT,USER,PASSWORD,DATABASE}}; set exactly one form"
     )]

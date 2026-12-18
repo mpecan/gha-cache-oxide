@@ -105,27 +105,55 @@ static GITHUB_DEFAULT_URL: LazyLock<Url> = LazyLock::new(|| {
     // on first access if this unwrap ever fails, which would be a
     // compile-time-detectable bug rather than a runtime surprise.
     #[allow(clippy::expect_used)]
-    Url::parse("https://token.actions.githubusercontent.com/.well-known/jwks")
-        .expect("static URL is always parseable")
+    Url::parse(crate::config::GITHUB_JWKS_URL).expect("static URL is always parseable")
 });
+
+/// Redirects the JWKS fetch follows, as reqwest's default policy does.
+const MAX_REDIRECTS: usize = 10;
 
 impl HttpJwksFetcher {
     /// Builds a fetcher for the GitHub Actions default issuer URL.
     ///
     /// Matches the constant upstream uses in `lib/scope.ts`.
-    #[must_use]
-    pub fn github_default() -> Self {
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn github_default() -> Result<Self, AuthError> {
         Self::new(GITHUB_DEFAULT_URL.clone())
     }
 
     /// Builds a fetcher for an arbitrary JWKS URL.
-    #[must_use]
-    pub fn new(url: Url) -> Self {
-        Self {
-            url,
-            client: reqwest::Client::new(),
-        }
+    ///
+    /// The client follows redirects as reqwest's default does, except
+    /// that once the chain has used https it refuses a redirect to any
+    /// other scheme: the key set is the only trust anchor for tokens,
+    /// so it is never fetched over a downgraded connection.
+    ///
+    /// # Errors
+    /// [`AuthError::JwksFetch`] if the HTTP client cannot be built
+    /// (e.g. the TLS backend fails to initialise).
+    pub fn new(url: Url) -> Result<Self, AuthError> {
+        let policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > MAX_REDIRECTS {
+                attempt.error("too many redirects")
+            } else if is_scheme_downgrade(attempt.previous(), attempt.url()) {
+                attempt.error("refusing redirect from https to a non-https URL")
+            } else {
+                attempt.follow()
+            }
+        });
+        let client = reqwest::Client::builder()
+            .redirect(policy)
+            .build()
+            .map_err(|e| AuthError::JwksFetch(e.to_string()))?;
+        Ok(Self { url, client })
     }
+}
+
+/// True when an earlier URL of the redirect chain was https and the
+/// next one is not.
+fn is_scheme_downgrade(previous: &[Url], next: &Url) -> bool {
+    next.scheme() != "https" && previous.iter().any(|u| u.scheme() == "https")
 }
 
 #[async_trait::async_trait]
@@ -241,7 +269,7 @@ mod tests {
         // Touch the LazyLock to ensure the URL literal parses — if the
         // constant is ever edited to something malformed we want a
         // loud failure at this test's first-access, not at startup.
-        let fetcher = HttpJwksFetcher::github_default();
+        let fetcher = HttpJwksFetcher::github_default().unwrap();
         assert!(
             fetcher
                 .url
@@ -272,7 +300,7 @@ mod tests {
         let url = format!("{}/.well-known/jwks", server.uri())
             .parse()
             .unwrap();
-        let fetcher = HttpJwksFetcher::new(url);
+        let fetcher = HttpJwksFetcher::new(url).unwrap();
         let keys = fetcher.fetch().await.unwrap();
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].kid, "A");
@@ -289,7 +317,7 @@ mod tests {
         let url = format!("{}/.well-known/jwks", server.uri())
             .parse()
             .unwrap();
-        let fetcher = HttpJwksFetcher::new(url);
+        let fetcher = HttpJwksFetcher::new(url).unwrap();
         match fetcher.fetch().await {
             Err(AuthError::JwksFetch(msg)) => assert!(
                 msg.contains("500") || msg.to_lowercase().contains("server"),
@@ -314,12 +342,46 @@ mod tests {
         let url = format!("{}/.well-known/jwks", server.uri())
             .parse()
             .unwrap();
-        let fetcher = HttpJwksFetcher::new(url);
+        let fetcher = HttpJwksFetcher::new(url).unwrap();
         match fetcher.fetch().await {
             Err(AuthError::JwksFetch(_)) => {}
             Err(other) => panic!("expected JwksFetch, got {other:?}"),
             Ok(keys) => panic!("expected Err, got Ok({keys:?})"),
         }
+    }
+
+    #[test]
+    fn scheme_downgrade_is_detected_only_after_https() {
+        let https: Url = "https://forge.example/jwks".parse().unwrap();
+        let http: Url = "http://forge.example/jwks".parse().unwrap();
+        assert!(is_scheme_downgrade(std::slice::from_ref(&https), &http));
+        assert!(is_scheme_downgrade(&[http.clone(), https.clone()], &http));
+        assert!(!is_scheme_downgrade(std::slice::from_ref(&https), &https));
+        assert!(!is_scheme_downgrade(std::slice::from_ref(&http), &http));
+        assert!(!is_scheme_downgrade(std::slice::from_ref(&http), &https));
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_follows_same_scheme_redirect() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/old"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/new", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/new"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"keys": [{"kid": "B", "n": "m", "e": "AQAB"}]}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        let url = format!("{}/old", server.uri()).parse().unwrap();
+        let keys = HttpJwksFetcher::new(url).unwrap().fetch().await.unwrap();
+        assert_eq!(keys[0].kid, "B");
     }
 
     #[tokio::test]
