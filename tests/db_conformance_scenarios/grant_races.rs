@@ -82,7 +82,8 @@ pub async fn grant_minted_during_a_save_again_dies_with_it(db: &dyn Db) {
 /// or a grant that no longer works, never an error. On Postgres the
 /// mint reads the entry from its snapshot, then its foreign-key check
 /// waits for the removal and finds the row gone; on `MySQL` the mint's
-/// locking read waits and then finds nothing.
+/// locking read waits and then finds nothing (on a server set to READ
+/// COMMITTED, its foreign-key check finds the row gone, as on Postgres).
 pub async fn grant_minted_during_a_removal_is_a_miss(db: &dyn Db) {
     let scope = "scn-race-remove";
     let entry = seed(db, scope).await;

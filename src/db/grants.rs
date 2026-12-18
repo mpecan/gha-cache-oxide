@@ -25,7 +25,7 @@
 //! nothing and the caller answers a miss instead of a dead address. On
 //! Postgres the insert can read the entry from its snapshot and then
 //! find it gone in the foreign-key check (SQLSTATE 23503); that is the
-//! same miss.
+//! same miss. So it is on `MySQL` under READ COMMITTED (error 1452).
 
 use sqlx::mysql::{MySqlConnection, MySqlPool};
 use sqlx::postgres::{PgConnection, PgPool};
@@ -184,8 +184,23 @@ pub(super) async fn mysql_create(
     .bind(expires_at_ms)
     .bind(cache_entry_id)
     .execute(pool)
-    .await?;
-    Ok((done.rows_affected() == 1).then_some(token))
+    .await;
+    match done {
+        Ok(done) => Ok((done.rows_affected() == 1).then_some(token)),
+        // Under READ COMMITTED the insert's read takes no lock, so the
+        // entry can be removed before its foreign-key check: the same
+        // miss as an entry already gone.
+        Err(e) if is_mysql_missing_parent(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `ER_NO_REFERENCED_ROW_2` (1452). Its SQLSTATE, 23000, is shared by
+/// every integrity error, so the vendor number is what tells it apart.
+fn is_mysql_missing_parent(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|e| e.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+        .is_some_and(|e| e.number() == 1452)
 }
 
 pub(super) async fn mysql_resolve(
