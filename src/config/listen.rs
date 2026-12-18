@@ -1,5 +1,6 @@
 //! Listener settings: the optional transfer listener (`TRANSFER_PORT`)
-//! and native TLS (`TLS_CERT_FILE` + `TLS_KEY_FILE`).
+//! and native TLS (`TLS_CERT_FILE` + `TLS_KEY_FILE`, reread every
+//! `TLS_RELOAD_SECONDS`).
 //!
 //! Only the settings are parsed here. The certificate and key are read
 //! and checked by `server::tls::load`, which the binary calls right
@@ -7,6 +8,7 @@
 //! port, so a bad file fails startup rather than the first handshake.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use url::Url;
 
@@ -20,7 +22,15 @@ pub struct TlsFiles {
     pub cert_file: PathBuf,
     /// `TLS_KEY_FILE`: the leaf's private key (PKCS#8, PKCS#1 or SEC1), PEM.
     pub key_file: PathBuf,
+    /// `TLS_RELOAD_SECONDS` (default 3600): how often both files are
+    /// read again, so a certificate renewed in place (cert-manager) is
+    /// served without a restart. `None` (`0`) never rereads them.
+    pub reload_every: Option<Duration>,
 }
+
+/// Default for `TLS_RELOAD_SECONDS`: an hour, well inside any
+/// certificate's renewal window.
+pub const DEFAULT_TLS_RELOAD_SECONDS: u32 = 3600;
 
 /// Reads `TRANSFER_PORT`. Unset or empty: no transfer listener, the
 /// protocol listener serves the transfer paths too. A value equal to a
@@ -45,16 +55,29 @@ pub(super) fn parse_transfer_port(port: u16) -> Result<Option<u16>, ConfigError>
 }
 
 /// Reads `TLS_CERT_FILE` and `TLS_KEY_FILE`: both set turns TLS on,
-/// neither leaves it off, one alone is refused.
+/// neither leaves it off, one alone is refused. `TLS_RELOAD_SECONDS` is
+/// read with them; set without TLS it is refused, since it would do
+/// nothing.
 pub(super) fn parse_tls_files() -> Result<Option<TlsFiles>, ConfigError> {
     match (
         env::optional("TLS_CERT_FILE"),
         env::optional("TLS_KEY_FILE"),
     ) {
-        (None, None) => Ok(None),
+        (None, None) => {
+            if let Some(raw) = env::optional("TLS_RELOAD_SECONDS") {
+                return Err(ConfigError::Invalid {
+                    var: "TLS_RELOAD_SECONDS",
+                    value: raw,
+                    reason: "set without TLS_CERT_FILE/TLS_KEY_FILE, so there is nothing to reload"
+                        .into(),
+                });
+            }
+            Ok(None)
+        }
         (Some(cert), Some(key)) => Ok(Some(TlsFiles {
             cert_file: cert.into(),
             key_file: key.into(),
+            reload_every: parse_reload_every()?,
         })),
         (Some(_), None) => Err(ConfigError::Unpaired {
             set: "TLS_CERT_FILE",
@@ -65,6 +88,13 @@ pub(super) fn parse_tls_files() -> Result<Option<TlsFiles>, ConfigError> {
             missing: "TLS_CERT_FILE",
         }),
     }
+}
+
+/// `TLS_RELOAD_SECONDS`: whole seconds, default
+/// [`DEFAULT_TLS_RELOAD_SECONDS`]; `0` turns rereading off.
+fn parse_reload_every() -> Result<Option<Duration>, ConfigError> {
+    let secs = env::u32_or_default("TLS_RELOAD_SECONDS", DEFAULT_TLS_RELOAD_SECONDS)?;
+    Ok((secs > 0).then(|| Duration::from_secs(u64::from(secs))))
 }
 
 /// Refuses a non-https `API_BASE_URL` while native TLS is on, in every
@@ -160,7 +190,52 @@ mod tests {
             Some(TlsFiles {
                 cert_file: "/c.pem".into(),
                 key_file: "/k.pem".into(),
+                reload_every: Some(Duration::from_secs(3600)),
             })
+        );
+    }
+
+    #[test]
+    fn tls_reload_seconds_sets_the_interval_and_zero_turns_it_off() {
+        let tls = |secs| {
+            parse(&[
+                ("TLS_CERT_FILE", "/c.pem"),
+                ("TLS_KEY_FILE", "/k.pem"),
+                ("TLS_RELOAD_SECONDS", secs),
+                ("API_BASE_URL", "https://cache.internal:8444"),
+            ])
+            .unwrap()
+            .tls
+            .unwrap()
+        };
+        assert_eq!(tls("60").reload_every, Some(Duration::from_secs(60)));
+        assert_eq!(tls("0").reload_every, None);
+    }
+
+    #[test]
+    fn tls_reload_seconds_that_is_not_a_number_is_refused() {
+        let err = parse(&[
+            ("TLS_CERT_FILE", "/c.pem"),
+            ("TLS_KEY_FILE", "/k.pem"),
+            ("TLS_RELOAD_SECONDS", "1h"),
+            ("API_BASE_URL", "https://cache.internal:8444"),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("TLS_RELOAD_SECONDS"), "{err}");
+    }
+
+    #[test]
+    fn tls_reload_seconds_without_tls_is_refused() {
+        let err = parse(&[("TLS_RELOAD_SECONDS", "60")]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::Invalid {
+                    var: "TLS_RELOAD_SECONDS",
+                    ..
+                }
+            ),
+            "{err}"
         );
     }
 

@@ -32,6 +32,7 @@ pub(super) fn minimal_env() -> Vec<(&'static str, Option<&'static str>)> {
         ("PROXY_MAX_REQUEST_BODY_BYTES", None),
         ("FORGEJO_CACHE_SECRET", None),
         ("UPLOAD_TTL_SECONDS", None),
+        ("TLS_RELOAD_SECONDS", None),
         ("DOWNLOAD_TTL_SECONDS", None),
         ("SERVICE_PROFILE", None),
         ("TOKEN_ISSUER", None),

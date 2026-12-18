@@ -9,9 +9,15 @@
 //! cannot pick a process default on its own, so the provider is passed
 //! rather than installed. ALPN offers `h2` and `http/1.1`, as plain
 //! listeners serve both.
+//!
+//! [`spawn_reloader`] rereads both files every `TLS_RELOAD_SECONDS` and
+//! swaps the config in place, so a certificate renewed on disk (for
+//! example by cert-manager) is served to new connections without a
+//! restart. A pair that no longer loads keeps the one being served.
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum_server::tls_rustls::RustlsConfig;
 use rustls::ServerConfig;
@@ -28,6 +34,51 @@ use crate::config::{ConfigError, TlsFiles};
 /// when a file cannot be read, holds no PEM certificate or key, or the
 /// key does not belong to the leaf certificate.
 pub fn load(files: &TlsFiles) -> Result<RustlsConfig, ConfigError> {
+    Ok(RustlsConfig::from_config(server_config(files)?))
+}
+
+/// Rereads `files` every `every` and swaps the result into `config`.
+///
+/// Every listener holds `config`, so new connections get the files as
+/// they are now. Connections already open keep the certificate they shook
+/// hands with. A pair that does not load (half-written, mismatched,
+/// gone) is logged at warn, naming the file and the reason, and the
+/// pair being served stays.
+pub fn spawn_reloader(
+    config: RustlsConfig,
+    files: TlsFiles,
+    every: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(every);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick fires at once; the files were just loaded.
+        ticks.tick().await;
+        loop {
+            ticks.tick().await;
+            let reread = files.clone();
+            match tokio::task::spawn_blocking(move || server_config(&reread)).await {
+                Ok(Ok(fresh)) => {
+                    config.reload_from_config(fresh);
+                    tracing::debug!(
+                        cert_file = %files.cert_file.display(),
+                        "reloaded TLS certificate and key"
+                    );
+                }
+                Ok(Err(e)) => tracing::warn!(
+                    error = %e,
+                    "could not reload the TLS certificate and key; still serving the previous pair"
+                ),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "TLS reload task failed; still serving the previous pair"
+                ),
+            }
+        }
+    })
+}
+
+fn server_config(files: &TlsFiles) -> Result<Arc<ServerConfig>, ConfigError> {
     let certs = read_certs(&files.cert_file)?;
     let key = PrivateKeyDer::from_pem_file(&files.key_file)
         .map_err(|e| invalid("TLS_KEY_FILE", &files.key_file, &e.to_string()))?;
@@ -45,7 +96,7 @@ pub fn load(files: &TlsFiles) -> Result<RustlsConfig, ConfigError> {
             )
         })?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(RustlsConfig::from_config(Arc::new(config)))
+    Ok(Arc::new(config))
 }
 
 fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, ConfigError> {
@@ -96,6 +147,7 @@ mod tests {
         TlsFiles {
             cert_file: p.cert.clone(),
             key_file: p.key.clone(),
+            reload_every: None,
         }
     }
 
@@ -163,5 +215,52 @@ mod tests {
         let err = load(&files(&p)).unwrap_err();
         assert_eq!(var_of(&err), "TLS_KEY_FILE");
         assert!(err.to_string().contains("does not pair"), "{err}");
+    }
+
+    /// Polls until `cond` holds or `secs` pass.
+    async fn eventually(secs: u64, cond: impl Fn() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        while tokio::time::Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cond()
+    }
+
+    #[tokio::test]
+    async fn reloader_swaps_in_a_renewed_pair() {
+        let first = self_signed();
+        let p = write_pair(&first.cert.pem(), &first.signing_key.serialize_pem());
+        let cfg = load(&files(&p)).unwrap();
+        let before = cfg.get_inner();
+        let task = spawn_reloader(cfg.clone(), files(&p), Duration::from_millis(50));
+        let renewed = self_signed();
+        std::fs::write(&p.key, renewed.signing_key.serialize_pem()).unwrap();
+        std::fs::write(&p.cert, renewed.cert.pem()).unwrap();
+        assert!(eventually(5, || !Arc::ptr_eq(&cfg.get_inner(), &before)).await);
+        assert_eq!(
+            cfg.get_inner().alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn reloader_keeps_the_served_pair_when_the_files_stop_loading() {
+        let ck = self_signed();
+        let p = write_pair(&ck.cert.pem(), &ck.signing_key.serialize_pem());
+        let cfg = load(&files(&p)).unwrap();
+        let before = cfg.get_inner();
+        // A key of another certificate: the pair no longer matches.
+        std::fs::write(&p.key, self_signed().signing_key.serialize_pem()).unwrap();
+        let task = spawn_reloader(cfg.clone(), files(&p), Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(Arc::ptr_eq(&cfg.get_inner(), &before));
+        // And a pair that loads again is picked up.
+        std::fs::write(&p.key, ck.signing_key.serialize_pem()).unwrap();
+        assert!(eventually(5, || !Arc::ptr_eq(&cfg.get_inner(), &before)).await);
+        task.abort();
     }
 }
