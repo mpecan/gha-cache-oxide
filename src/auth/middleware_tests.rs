@@ -148,7 +148,12 @@ async fn build_harness(entries: Vec<JwkEntry>, skip_validation: bool) -> TestHar
     let db: Arc<dyn Db> = Arc::new(db);
     let storage = Arc::new(FilesystemAdapter::new(tmp.path()).unwrap());
     let fetcher = StaticFetcher::new(entries);
-    let jwks = Arc::new(JwksCache::new(fetcher.clone()));
+    // No refetch interval: the rotation test looks a new kid up right
+    // after the first fetch (the interval has its own tests in jwks.rs).
+    let jwks = Arc::new(JwksCache::with_refetch_interval(
+        fetcher.clone(),
+        std::time::Duration::ZERO,
+    ));
     let config = AppConfig {
         skip_token_validation: skip_validation,
         ..AppConfig::test_defaults(

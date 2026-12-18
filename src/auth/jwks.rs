@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use jsonwebtoken::DecodingKey;
 use serde::Deserialize;
@@ -38,58 +39,108 @@ pub trait JwksFetcher: Send + Sync {
     async fn fetch(&self) -> Result<Vec<JwkEntry>, AuthError>;
 }
 
+/// Least time between two fetches of the key set. A token naming an
+/// unknown `kid` within this window of the last fetch is refused
+/// without fetching, so tokens with made-up `kid`s cannot make the
+/// service hammer the key-set endpoint (the forge's, in the
+/// `eventemper` profile). A rotated-in key is picked up by the first
+/// lookup after the window.
+pub const DEFAULT_REFETCH_INTERVAL: Duration = Duration::from_secs(10);
+
 /// `kid` → `DecodingKey` cache. Cheap to clone — the inner `Mutex` is
 /// behind an `Arc` supplied by callers.
 pub struct JwksCache {
     fetcher: Arc<dyn JwksFetcher>,
     keys: Mutex<HashMap<String, DecodingKey>>,
+    /// When the key set was last fetched (attempts that failed
+    /// included). Held across a fetch, so concurrent misses share one.
+    last_fetch: Mutex<Option<Instant>>,
+    refetch_interval: Duration,
 }
 
 impl JwksCache {
-    /// Constructs a cache backed by `fetcher`. The cache starts empty;
-    /// the first lookup will trigger a fetch.
+    /// Constructs a cache backed by `fetcher` that fetches at most once
+    /// per [`DEFAULT_REFETCH_INTERVAL`]. The cache starts empty; the
+    /// first lookup will trigger a fetch.
     #[must_use]
     pub fn new(fetcher: Arc<dyn JwksFetcher>) -> Self {
+        Self::with_refetch_interval(fetcher, DEFAULT_REFETCH_INTERVAL)
+    }
+
+    /// As [`Self::new`], fetching at most once per `refetch_interval`.
+    #[must_use]
+    pub fn with_refetch_interval(
+        fetcher: Arc<dyn JwksFetcher>,
+        refetch_interval: Duration,
+    ) -> Self {
         Self {
             fetcher,
             keys: Mutex::new(HashMap::new()),
+            last_fetch: Mutex::new(None),
+            refetch_interval,
         }
     }
 
     /// Returns the decoding key for the given `kid`. On miss the entire
     /// JWKS document is re-fetched and every returned key is inserted
-    /// (existing entries overwritten). Returns
-    /// [`AuthError::UnknownKey`] if `kid` is still absent after fetch.
-    ///
-    /// **Concurrent-fetch note:** two simultaneous misses both fetch.
-    /// JWKS endpoints tolerate this; a dedup mechanism would add
-    /// complexity disproportionate to the contention we expect.
+    /// (existing entries overwritten), unless the last fetch was less
+    /// than the refetch interval ago. Concurrent misses share one fetch.
+    /// Returns [`AuthError::UnknownKey`] if `kid` is still absent.
     ///
     /// # Errors
     /// Propagates [`AuthError::JwksFetch`] from the underlying fetcher
-    /// or the base64/RSA-component decode of the returned key material.
+    /// or the base64/RSA-component decode of the returned key material,
+    /// logged at warn so an unreachable key set is told apart from bad
+    /// tokens.
     pub async fn get(&self, kid: &str) -> Result<DecodingKey, AuthError> {
-        // Fast path: already cached.
-        {
-            let guard = self.keys.lock().await;
-            if let Some(k) = guard.get(kid) {
-                return Ok(k.clone());
-            }
+        if let Some(k) = self.cached(kid).await {
+            return Ok(k);
         }
+        let mut last_fetch = self.last_fetch.lock().await;
+        // A fetch that ran while we waited may have brought the key.
+        if let Some(k) = self.cached(kid).await {
+            return Ok(k);
+        }
+        if last_fetch.is_some_and(|t| t.elapsed() < self.refetch_interval) {
+            tracing::debug!(
+                kid,
+                "unknown kid within the JWKS refetch interval; not fetching"
+            );
+            return Err(AuthError::UnknownKey(kid.to_string()));
+        }
+        *last_fetch = Some(Instant::now());
+        let fetched = self.fetch_into_cache().await;
+        drop(last_fetch);
+        if let Err(e) = &fetched {
+            tracing::warn!(error = %e, "fetching the JWKS key set failed");
+        }
+        fetched?;
+        self.cached(kid)
+            .await
+            .ok_or_else(|| AuthError::UnknownKey(kid.to_string()))
+    }
 
-        // Miss — fetch the full document and overwrite the cache.
+    async fn cached(&self, kid: &str) -> Option<DecodingKey> {
+        self.keys.lock().await.get(kid).cloned()
+    }
+
+    async fn fetch_into_cache(&self) -> Result<(), AuthError> {
         let entries = self.fetcher.fetch().await?;
         let mut guard = self.keys.lock().await;
+        let mut result = Ok(());
         for entry in entries {
-            let key = DecodingKey::from_rsa_components(&entry.n, &entry.e)
-                .map_err(|e| AuthError::JwksFetch(e.to_string()))?;
-            guard.insert(entry.kid, key);
+            match DecodingKey::from_rsa_components(&entry.n, &entry.e) {
+                Ok(key) => {
+                    guard.insert(entry.kid, key);
+                }
+                Err(e) => {
+                    result = Err(AuthError::JwksFetch(e.to_string()));
+                    break;
+                }
+            }
         }
-
-        guard
-            .get(kid)
-            .cloned()
-            .ok_or_else(|| AuthError::UnknownKey(kid.to_string()))
+        drop(guard);
+        result
     }
 }
 
@@ -237,7 +288,7 @@ mod tests {
     #[tokio::test]
     async fn get_refetches_on_kid_miss() {
         let fetcher = TestFetcher::new(vec![fake_entry("A")]);
-        let cache = JwksCache::new(fetcher.clone());
+        let cache = JwksCache::with_refetch_interval(fetcher.clone(), Duration::ZERO);
 
         cache.get("A").await.unwrap();
         assert_eq!(fetcher.calls(), 1);
@@ -385,10 +436,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_misses_both_reach_fetcher() {
-        // Documented trade-off: two simultaneous kid-misses both fetch
-        // — we don't dedup. Pin that so a future refactor adding dedup
-        // trips this assertion and prompts the decision.
+    async fn concurrent_misses_share_one_fetch() {
         let fetcher = TestFetcher::new(vec![fake_entry("A")]);
         let cache = Arc::new(JwksCache::new(fetcher.clone()));
         let c1 = cache.clone();
@@ -398,10 +446,52 @@ mod tests {
         });
         assert!(r1.is_ok());
         assert!(r2.is_ok());
-        assert!(
-            fetcher.calls() >= 1,
-            "at least one fetch expected, got {}",
-            fetcher.calls()
-        );
+        assert_eq!(fetcher.calls(), 1);
+    }
+
+    /// Tokens naming made-up `kid`s do not each cost a fetch.
+    #[tokio::test]
+    async fn unknown_kids_within_the_interval_do_not_refetch() {
+        let fetcher = TestFetcher::new(vec![fake_entry("A")]);
+        let cache = JwksCache::with_refetch_interval(fetcher.clone(), Duration::from_millis(200));
+        cache.get("A").await.unwrap();
+        for kid in ["x", "y", "z"] {
+            assert!(matches!(
+                cache.get(kid).await,
+                Err(AuthError::UnknownKey(_))
+            ));
+        }
+        assert_eq!(fetcher.calls(), 1, "no refetch inside the interval");
+        cache.get("A").await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(matches!(
+            cache.get("x").await,
+            Err(AuthError::UnknownKey(_))
+        ));
+        assert_eq!(fetcher.calls(), 2, "refetched once the interval passed");
+    }
+
+    struct FailingFetcher(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl JwksFetcher for FailingFetcher {
+        async fn fetch(&self) -> Result<Vec<JwkEntry>, AuthError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(AuthError::JwksFetch("down".into()))
+        }
+    }
+
+    /// An unreachable key set is reported as such, then not hammered.
+    #[tokio::test]
+    async fn a_failed_fetch_is_reported_and_also_rate_limited() {
+        let fetcher = Arc::new(FailingFetcher(AtomicUsize::new(0)));
+        let cache = JwksCache::new(fetcher.clone());
+        assert!(matches!(cache.get("A").await, Err(AuthError::JwksFetch(_))));
+        assert!(matches!(
+            cache.get("A").await,
+            Err(AuthError::UnknownKey(_))
+        ));
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
     }
 }
