@@ -77,7 +77,8 @@ sentence naming the key set's address without its user name,
 password, query or fragment (the `503` goes to any caller, before the
 token's signature is checked, and the warning logged with it names
 it the same way): no token can be verified until the forge answers.
-The key set is fetched at most once per 10 seconds;
+The key set is fetched at most once per 10 seconds, counted from
+the end of the last fetch (one that hangs gives up after 10 seconds);
 within that time of a failed fetch, a token whose `kid` is not cached
 gets the same `503` without another fetch, and the first call after it
 fetches again. On twirp

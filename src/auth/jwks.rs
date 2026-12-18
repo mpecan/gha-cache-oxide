@@ -40,9 +40,9 @@ pub trait JwksFetcher: Send + Sync {
 }
 
 /// Least time between two fetches of the key set. A token naming an
-/// unknown `kid` within this window of the last fetch is refused
-/// without fetching, so tokens with made-up `kid`s cannot make the
-/// service hammer the key-set endpoint (the forge's, in the
+/// unknown `kid` within this window of the end of the last fetch is
+/// refused without fetching, so tokens with made-up `kid`s cannot make
+/// the service hammer the key-set endpoint (the forge's, in the
 /// `eventemper` profile). A rotated-in key is picked up by the first
 /// lookup after the window.
 pub const DEFAULT_REFETCH_INTERVAL: Duration = Duration::from_secs(10);
@@ -58,7 +58,7 @@ pub struct JwksCache {
     refetch_interval: Duration,
 }
 
-/// When the key set was last fetched, and why that fetch failed, if it
+/// When the last fetch of the key set ended, and why it failed, if it
 /// did. A miss within the refetch interval answers from this: an
 /// unknown `kid` after a fetch that worked, the same failure again
 /// after one that did not, so the service keeps reporting the key set
@@ -127,10 +127,12 @@ impl JwksCache {
                 AuthError::JwksFetch,
             ));
         }
-        let at = Instant::now();
         let fetched = self.fetch_into_cache().await;
+        // The interval runs from when the fetch ended: a fetch that hung
+        // until its timeout (as long as the interval by default) would
+        // otherwise leave every lookup queued behind it to fetch again.
         *last_fetch = Some(LastFetch {
-            at,
+            at: Instant::now(),
             error: fetched.as_ref().err().map(|e| match e {
                 AuthError::JwksFetch(reason) => reason.clone(),
                 other => other.to_string(),

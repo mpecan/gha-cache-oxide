@@ -311,3 +311,38 @@ async fn a_key_set_that_comes_back_is_used_after_the_interval() {
     ));
     assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
 }
+
+/// Fails after taking `delay`, longer than the refetch interval: a key
+/// set that hangs until the fetch times out.
+struct SlowFailingFetcher {
+    delay: Duration,
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl JwksFetcher for SlowFailingFetcher {
+    async fn fetch(&self) -> Result<Vec<JwkEntry>, AuthError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        Err(AuthError::JwksFetch("timed out".into()))
+    }
+}
+
+/// The refetch interval starts when a failed fetch ends, not when it
+/// started: a lookup that waited for a fetch slower than the interval
+/// gets the same failure, without a fetch of its own.
+#[tokio::test]
+async fn the_interval_starts_when_a_slow_failed_fetch_ends() {
+    let fetcher = Arc::new(SlowFailingFetcher {
+        delay: Duration::from_millis(300),
+        calls: AtomicUsize::new(0),
+    });
+    let cache = JwksCache::with_refetch_interval(fetcher.clone(), Duration::from_millis(200));
+    let (a, b) = tokio::join!(cache.get("A"), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cache.get("B").await
+    });
+    assert!(matches!(a, Err(AuthError::JwksFetch(_))), "{a:?}");
+    assert!(matches!(b, Err(AuthError::JwksFetch(_))), "{b:?}");
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+}
