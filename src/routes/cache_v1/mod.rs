@@ -52,7 +52,7 @@
 //! byte>`, so chunks may come in any order and at once, and one sent
 //! again at the same offset replaces the earlier one. A chunk claims the
 //! upload while it streams and a commit claims it before reading the
-//! chunks, each by one update of the upload's row (`db::ChunkClaim`), so
+//! chunks, each by an update of the upload's row (`db::ChunkClaim`), so
 //! across replicas sharing the database a commit never runs while a
 //! chunk is in flight (409) and no chunk lands once a commit started
 //! (404). Commit proves the

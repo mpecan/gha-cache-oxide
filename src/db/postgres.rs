@@ -197,7 +197,7 @@ impl Db for PostgresDb {
     async fn claim_upload_chunk(
         &self,
         id: i64,
-        claim: super::ChunkClaim,
+        claim: super::ChunkClaim<'_>,
     ) -> Result<bool, sqlx::Error> {
         super::chunk_claims::postgres(&self.pool, id, claim).await
     }

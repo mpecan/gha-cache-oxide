@@ -210,13 +210,15 @@ pub trait Db: Send + Sync {
 
     /// Takes or releases a chunk's claim on a first-version upload, or
     /// starts its commit (`eventemper` profile; see [`ChunkClaim`] for
-    /// what each step does and what `true` means). Each is one
-    /// conditional update of the upload's row, so a chunk's claim and a
-    /// commit's exclude each other across replicas.
+    /// what each step does and what `true` means). Each is a
+    /// conditional update of the upload's row (in one transaction with
+    /// the claim's own row, for a chunk's claim), so a chunk's claim and
+    /// a commit's exclude each other across replicas.
     ///
     /// # Errors
     /// Returns `sqlx::Error` on update failure.
-    async fn claim_upload_chunk(&self, id: i64, claim: ChunkClaim) -> Result<bool, sqlx::Error>;
+    async fn claim_upload_chunk(&self, id: i64, claim: ChunkClaim<'_>)
+    -> Result<bool, sqlx::Error>;
 
     // ---- storage locations --------------------------------------------
 

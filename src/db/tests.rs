@@ -30,6 +30,7 @@ async fn migrations_produce_expected_tables() {
             "cache_entries",
             "download_grants",
             "storage_locations",
+            "upload_chunk_claims",
             "uploads"
         ]
     );

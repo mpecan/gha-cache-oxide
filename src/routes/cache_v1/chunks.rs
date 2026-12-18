@@ -7,8 +7,9 @@
 //! `access.not_found`.
 //!
 //! A chunk holds a claim on its upload while it streams, and a commit
-//! claims the upload before it reads the chunks (`db::ChunkClaim`, one
-//! row update each, so they exclude each other across replicas): a
+//! claims the upload before it reads the chunks (`db::ChunkClaim`, an
+//! update of the upload's row each, so they exclude each other across
+//! replicas): a
 //! commit while a chunk is in flight is 409
 //! `actions.cache_upload_in_progress`, and a chunk that arrives once a
 //! commit started is 404 `access.not_found`, as for a committed upload

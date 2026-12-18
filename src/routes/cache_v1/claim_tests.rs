@@ -174,6 +174,60 @@ async fn the_first_attempt_is_reported_before_the_retries() {
     assert_eq!(tries.load(Ordering::SeqCst), 2);
 }
 
+/// A `Take` reported as failed may have landed (its acknowledgement was
+/// lost); releasing that claim, as the `Take` task then does, frees it.
+#[tokio::test]
+async fn a_take_reported_as_failed_but_landed_is_released() {
+    let (db, upload) = db_with_upload().await;
+    let claim_id: Arc<str> = "lost-ack".into();
+    let take = ChunkClaim::Take {
+        now_ms: now_ms(),
+        claim_id: &claim_id,
+    };
+    assert!(db.claim_upload_chunk(upload.id, take).await.unwrap());
+    let until = Instant::now() + TTL;
+    let first = super::spawn_release(&db, upload.id, &claim_id, until);
+    first.expect("a runtime").await.unwrap();
+    wait_commit_can_start(&db, upload.id).await;
+}
+
+/// Releasing a `Take` that never landed frees no other chunk's claim:
+/// the commit is still refused while that chunk streams.
+#[tokio::test]
+async fn releasing_a_take_that_never_landed_frees_no_other_claim() {
+    let (db, upload) = db_with_upload().await;
+    let held = ChunkClaimGuard::take(&db, &upload, TTL).await.unwrap();
+    let held = held.expect("taken");
+    let until = Instant::now() + TTL;
+    let first = super::spawn_release(&db, upload.id, &"never-landed".into(), until);
+    first.expect("a runtime").await.unwrap();
+    let claim = ChunkClaim::BeginCommit { now_ms: now_ms() };
+    assert!(!db.claim_upload_chunk(upload.id, claim).await.unwrap());
+    held.release().await;
+    let claim = ChunkClaim::BeginCommit { now_ms: now_ms() };
+    assert!(db.claim_upload_chunk(upload.id, claim).await.unwrap());
+}
+
+/// A claim released twice (a retried release that had landed) frees
+/// only itself, not another chunk's claim of the same upload.
+#[tokio::test]
+async fn a_claim_released_twice_frees_no_other_claim() {
+    let (db, upload) = db_with_upload().await;
+    let first = ChunkClaimGuard::take(&db, &upload, TTL).await.unwrap();
+    let first = first.expect("taken");
+    let second = ChunkClaimGuard::take(&db, &upload, TTL).await.unwrap();
+    let second = second.expect("taken");
+    let (claim_id, until) = (Arc::clone(&first.claim_id), first.until);
+    first.release().await;
+    let again = super::spawn_release(&db, upload.id, &claim_id, until);
+    again.expect("a runtime").await.unwrap();
+    let claim = ChunkClaim::BeginCommit { now_ms: now_ms() };
+    assert!(!db.claim_upload_chunk(upload.id, claim).await.unwrap());
+    second.release().await;
+    let claim = ChunkClaim::BeginCommit { now_ms: now_ms() };
+    assert!(db.claim_upload_chunk(upload.id, claim).await.unwrap());
+}
+
 #[tokio::test]
 async fn a_release_failing_past_the_upload_bound_gives_up() {
     let tries = AtomicU32::new(0);
