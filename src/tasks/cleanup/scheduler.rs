@@ -33,7 +33,7 @@ use chrono::Utc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::{entries, locations, merges, parts, repo_size, uploads};
+use super::{entries, grants, locations, merges, parts, repo_size, uploads};
 use crate::db::Db;
 use crate::db::id::now_ms;
 use crate::storage::StorageAdapter;
@@ -288,7 +288,8 @@ where
 
 async fn run_uploads_cycle(db: Arc<dyn Db>, storage: Arc<dyn StorageAdapter>) {
     let deleted = uploads::run(&*db, &*storage, now_ms()).await;
-    tracing::info!(deleted, "cleanup:uploads cycle complete");
+    let grants_deleted = grants::run(&*db, now_ms()).await;
+    tracing::info!(deleted, grants_deleted, "cleanup:uploads cycle complete");
 }
 
 async fn run_hourly_cycle(

@@ -44,11 +44,178 @@ Minimum required to boot:
 
 | Var | Example | Notes |
 |---|---|---|
-| `API_BASE_URL` | `http://localhost:3000` | Base URL the server advertises to clients in signed URLs. |
+| `API_BASE_URL` | `http://localhost:3000` | Base URL the server advertises to clients in signed URLs. With `TRANSFER_PORT` set it names the transfer listener. |
 | `STORAGE_DRIVER` | `filesystem`, `s3`, `gcs` | Required. Each driver unlocks its own set of vars (e.g. `STORAGE_FILESYSTEM_PATH`, `STORAGE_S3_BUCKET`). |
 | `DB_DRIVER` | `sqlite`, `postgres`, `mysql` | Required. Each driver unlocks its own set of vars (e.g. `DB_SQLITE_PATH`, `DB_POSTGRES_URL`). |
 
-Optional knobs with defaults: `PORT` (3000), `LOG_FORMAT` (`text`/`json`, default `text`), `CACHE_CLEANUP_OLDER_THAN_DAYS` (90), `CACHE_CLEANUP_UNUSED_OLDER_THAN_DAYS` (unset), `CACHE_MAX_REPO_SIZE_GB` (unset), `DISABLE_CLEANUP_JOBS`, `CLEANUP_UPLOADS_SCHEDULE` (`*/5 * * * *`), `CLEANUP_HOURLY_SCHEDULE` (`0 * * * *`), `CLEANUP_DAILY_SCHEDULE` (`0 0 * * *`), `ENABLE_DIRECT_DOWNLOADS`, `SKIP_TOKEN_VALIDATION`, `MANAGEMENT_API_KEY`, `DEFAULT_ACTIONS_RESULTS_URL` (default `https://results-receiver.actions.githubusercontent.com`), `PROXY_MAX_REQUEST_BODY_BYTES` (default 16 MiB = `16777216`).
+Optional knobs with defaults: `PORT` (3000), `TRANSFER_PORT` and `TLS_CERT_FILE` / `TLS_KEY_FILE` (unset; see [Listeners and TLS](#listeners-and-tls)), `LOG_FORMAT` (`text`/`json`, default `text`), `CACHE_CLEANUP_OLDER_THAN_DAYS` (90), `CACHE_CLEANUP_UNUSED_OLDER_THAN_DAYS` (unset), `CACHE_MAX_REPO_SIZE_GB` (unset), `DISABLE_CLEANUP_JOBS`, `CLEANUP_UPLOADS_SCHEDULE` (`*/5 * * * *`), `CLEANUP_HOURLY_SCHEDULE` (`0 * * * *`), `CLEANUP_DAILY_SCHEDULE` (`0 0 * * *`), `ENABLE_DIRECT_DOWNLOADS`, `SKIP_TOKEN_VALIDATION`, `MANAGEMENT_API_KEY`, `DEFAULT_ACTIONS_RESULTS_URL` (default `https://results-receiver.actions.githubusercontent.com`), `PROXY_MAX_REQUEST_BODY_BYTES` (default 16 MiB = `16777216`).
+
+### Service profile and cache-token verification
+
+| Var | Default | Notes |
+|---|---|---|
+| `SERVICE_PROFILE` | `github` | `github`: drop-in GitHub Actions cache, upstream parity. `eventemper`: companion cache service of an Eventemper forge, which mediates every cache call and mints a cache token per call. Any other value fails startup. |
+| `TOKEN_ISSUER` | `https://token.actions.githubusercontent.com` (github) | Required `iss` of the bearer token; when it overrides GitHub's issuer, a token without `iss` is refused. Required in the `eventemper` profile: the forge's cache-token issuer, `<forge URL>/api/v1/actions/cache`. |
+| `TOKEN_JWKS_URL` | `https://token.actions.githubusercontent.com/.well-known/jwks` (github) | Key set the token's `kid` is resolved against. Required in the `eventemper` profile: `<forge URL>/api/v1/actions/cache/jwks`. |
+| `TOKEN_AUDIENCE` | unset (github: `aud` not checked, as upstream) | Required `aud` of the token, compared exactly; when set in the `github` profile it is enforced there too, and a token without `aud` is refused. Required in the `eventemper` profile: the forge's `cache_service_url` as configured, without a final `/`. |
+| `UPLOAD_TTL_SECONDS` | `3600` | `eventemper` profile: how long an unfinalised upload's address accepts blocks, counted from the reservation and checked on every request, so it holds before `cleanup:uploads` removes the row. At least 1. No effect in the `github` profile. |
+| `DOWNLOAD_TTL_SECONDS` | `3600` | `eventemper` profile: how long a download address (`signed_download_url`, the first version's `archiveLocation`) keeps working, counted from the lookup that handed it out and checked on every request, so it holds before `cleanup:uploads` reaps the expired grant. At least 1. No effect in the `github` profile. |
+
+In the `eventemper` profile every protocol call's token is verified
+(RS256 by `kid`; `iss`, `aud`, `exp` and `nbf` must all be present and
+valid) and must carry `ac`, `repository_id` and `task_id`, the two ids
+as positive decimal text fitting a signed 64-bit integer (ASCII digits
+only: `0`, a sign, whitespace and an overflow are refused). Anything
+else, including the job's own runtime token and a token whose `kid`
+the fetched key set does not hold, is refused `401` with the stable
+code `access.sign_in_required`. When the key set at `TOKEN_JWKS_URL`
+cannot be fetched (unreachable, no connection within 5 seconds or no
+whole answer within 10, a non-2xx answer, a body that is not a key
+set), the call is answered `503` with
+`actions.cache_key_set_unavailable` (twirp `code` `unavailable`), the
+sentence naming the key set's address without its user name,
+password, query or fragment (the `503` goes to any caller, before the
+token's signature is checked, and the warning logged with it names
+it the same way): no token can be verified until the forge answers.
+The key set is fetched at most once per 10 seconds, counted from
+the end of the last fetch (one that hangs gives up after 10 seconds);
+within that time of a failed fetch, a token whose `kid` is not cached
+gets the same `503` without another fetch, and the first call after it
+fetches again. On twirp
+paths the refusal body keeps twirp's `{"code", "msg"}` and adds
+`"error_code": "<stable code>"`; elsewhere it is
+`{"code": "<stable code>", "message": "..."}`. The profile also
+refuses at startup, naming the variable: `SKIP_TOKEN_VALIDATION=true`,
+`ENABLE_DIRECT_DOWNLOADS=true`, a set `FORGEJO_CACHE_SECRET` (its v1
+routes collide with this profile's), and an `API_BASE_URL` that is
+not `https` unless its host is loopback (`localhost`, `127.0.0.0/8`,
+`[::1]`). A `TOKEN_JWKS_URL` that is plain `http` to a non-loopback
+host (a cluster-internal forge address, say) is accepted with a
+startup warning: the key set is the cache tokens' trust anchor, so
+that network path must be trusted. In every profile the key-set
+fetch refuses a redirect from `https` to a non-`https` URL. The catch-all proxy to `DEFAULT_ACTIONS_RESULTS_URL` is off:
+unmatched paths answer `404` with `access.not_found`.
+
+Scopes and key matching in the `eventemper` profile follow the token's
+`ac` claim as the forge mints it. A save writes only in the one scope
+with `Permission` 3 (the `github` profile takes the first with 2 or
+more); a token without one is refused `403`
+`actions.cache_scope_read_only`, so a pull request run writes its own
+scope and never the default branch's. A lookup searches the scopes in
+`ac` order, not sorted by permission, and every scope even when the
+call has no restore keys (upstream, and the `github` profile, stop
+after the first scope then). Within each scope it tries the primary
+key exactly, then as a prefix, then each restore key exactly and as a
+prefix; the newest entry wins a try. Keys compare as written, letter
+case kept, on every database driver. Saving again under a key and
+version the scope holds replaces the entry.
+
+Transfer addresses in the `eventemper` profile are the transfer's only
+credential, so each names an id with at least 122 random bits.
+`signed_upload_url` names a 128-bit token minted for the reservation,
+not the numeric upload id (about 33 bits, which the `github` profile
+keeps, as upstream); a numeric id answers `404` `access.not_found`. An
+upload address stops working once its upload is finalised and once it
+is `UPLOAD_TTL_SECONDS` old, the block-list commit included; an upload
+past that age is abandoned, and its finalize
+(`FinalizeCacheEntryUpload`, or the first version's
+`POST caches/<cacheId>`) is `404` `access.not_found`, as for an upload
+that never existed. `FinalizeCacheEntryUpload` must carry `size_bytes`
+(a decimal string or a number): without it, or with `null`, it is `400`
+`request.malformed`, and blocks that do not add up to it are `400`
+`actions.cache_upload_incomplete`. Every
+upload is bound to the reserving token's `task_id`: another task, a
+matrix sibling of the same repository and scope included, cannot
+finalise it (`404` `access.not_found`).
+
+Every lookup that hits (`GetCacheEntryDownloadURL`, the first
+version's `GET cache`) hands out its own download address,
+`<API_BASE_URL>/download/<grant>`: a 128-bit token minted for that
+lookup and stored in the database (`download_grants`), so it works
+across restarts and across replicas sharing the database. Two lookups
+get two addresses. An address stops working `DOWNLOAD_TTL_SECONDS`
+after its lookup, at once when the entry is saved again (the new
+archive gets new addresses from later lookups) and when the entry is
+removed; an address that no longer works answers `404`
+`access.not_found`, as one that never existed. Expired grants are
+reaped on the `cleanup:uploads` cadence. The `github` profile keeps
+upstream's `/download/<entry id>`: one address per entry, serving the
+replacement after a save-again and not time-bounded.
+
+The `eventemper` profile also serves the protocol's first version under
+`/_apis/artifactcache/` (what `@actions/cache` speaks against any host
+but GitHub's), with no runner secret: every call carries the same cache
+token, and `ac` and `task_id` apply as in the second version. One store
+answers both versions, so an entry either version saved is found by the
+other when the version hash agrees.
+
+| Call | Answer |
+|---|---|
+| `GET cache?keys=<k1,k2,...>&version=<v>` | `200 {cacheKey, scope, archiveLocation, creationTime}` (RFC 3339), or `204` on a miss |
+| `POST caches {key, version, cacheSize?}` | `201 {cacheId}`; `409` `actions.cache_upload_in_progress` while that key and version is uploading in the write scope |
+| `PATCH caches/<cacheId>`, `Content-Range: bytes <first>-<last>/*` | `204`; chunks in any order, one sent again at an offset replaces it; an unreadable range, or one past `cacheSize`, is `400` `request.malformed`; a chunk sent once the upload's commit has started is `404` `access.not_found` |
+| `POST caches/<cacheId> {size}` | `204`; a body without a non-negative integer `size` is `400` `request.malformed`; chunks that do not tile `0..size` are `400` `actions.cache_upload_incomplete`; a commit while a chunk of the upload is still being uploaded is `409` `actions.cache_upload_in_progress` (retry once every chunk is done) |
+
+`cacheId` is a positive integer answering only the task that reserved
+it; another task's, an unknown, a committed and an expired
+(`UPLOAD_TTL_SECONDS`) id are `404` `access.not_found`.
+A chunk holds a claim on its upload in the database while it streams,
+so the commit rule holds across replicas sharing it. The claim is
+released when the chunk ends, also when its client goes away mid-call,
+and a release the database refuses is retried until the upload's
+bound. Only a replica that dies mid-chunk (or a database failing for
+the whole bound) leaves the claim raised, and that upload can then only
+be abandoned at `UPLOAD_TTL_SECONDS` (its commit answers `409` until
+then, `404` after; a new reservation replaces it).
+`archiveLocation` is a no-credential per-lookup download address, as
+`signed_download_url` is (above). The `Accept` header's API version
+is ignored.
+
+Stable refusal codes of the `eventemper` profile:
+
+| Code | Status | Twirp `code` | When |
+|---|---|---|---|
+| `access.sign_in_required` | 401 | `unauthenticated` | no cache token, or one that fails verification against the key set |
+| `actions.cache_key_set_unavailable` | 503 | `unavailable` | the forge's key set (`TOKEN_JWKS_URL`) cannot be fetched |
+| `access.not_found` | 404 | `not_found` | no such upload, entry or path; an upload past `UPLOAD_TTL_SECONDS`; a download address past `DOWNLOAD_TTL_SECONDS`, superseded by a save-again, or whose entry is gone |
+| `request.malformed` | 400 | `malformed` | a body, query, block id or `Content-Range` the call cannot read; a finalize without `size_bytes` / `size` |
+| `actions.cache_upload_incomplete` | 400 | `invalid_argument` | finalize of an upload whose blocks or chunks are missing |
+| `actions.cache_upload_in_progress` | 409 | `already_exists` | first-version reservation while that key is uploading; first-version commit while a chunk of the upload is in flight |
+| `actions.cache_scope_read_only` | 403 | `permission_denied` | a save by a token with no scope of permission 3 |
+
+A wrong HTTP method on a served path, or an unknown twirp method,
+answers `404` with `access.not_found` too (twirp body under `/twirp`),
+not a bare `405`.
+
+Internal failures (500, and every 503 but the key-set outage above)
+keep the `{"statusCode", "message"}` body in both profiles. In the
+`github` profile an unfetchable key set stays a `401` whose message
+names the fetch error, as before. The `github` profile's refusal bodies are upstream's,
+unchanged.
+
+### Listeners and TLS
+
+Neither is an upstream knob; both work in every profile.
+
+| Var | Default | Notes |
+|---|---|---|
+| `TRANSFER_PORT` | unset | Port of a second listener that serves only the transfer paths (upload `PUT /devstoreaccount1/upload/<id>` and `/upload/<id>`, download `GET /download/<id>`, which is also the first version's `archiveLocation`) plus `/health`. The protocol listener on `PORT` then answers those paths `404` and serves everything else (twirp, `_apis/artifactcache`, management, `/health`, `/metrics`); the transfer listener answers every other path `404` and proxies nothing (in the `github` profile the protocol listener still proxies the paths it does not serve, the transfer paths excepted). Must differ from `PORT`. |
+| `TLS_CERT_FILE` | unset | PEM certificate chain, leaf first. Set together with `TLS_KEY_FILE`, or neither; one alone fails startup. |
+| `TLS_KEY_FILE` | unset | PEM private key of the leaf (PKCS#8, PKCS#1 or SEC1). |
+
+Transfer addresses are always built on `API_BASE_URL`, so with
+`TRANSFER_PORT` set it must name the transfer listener as clients reach
+it (e.g. `https://cache.example:8444` with `PORT=8443`,
+`TRANSFER_PORT=8444`); the service does not rewrite it. With
+`TLS_CERT_FILE` and `TLS_KEY_FILE` set every listener speaks HTTPS only
+(TLS 1.2 and 1.3 on rustls's `aws-lc-rs` provider, ALPN `h2` and
+`http/1.1`), and `API_BASE_URL` must then be `https`, loopback hosts
+included; an `http` one fails startup naming `API_BASE_URL`. The files are
+read once, at startup, before the database is opened or a port is
+bound: an unreadable file, one holding no certificate or key, or a key
+that does not belong to the leaf certificate fails startup naming the
+variable. Rotating the certificate takes a restart. A shutdown signal
+stops both listeners together and waits for their in-flight requests.
 
 The three `CLEANUP_*_SCHEDULE` knobs are cron expressions and default
 to upstream's `nitro.config.ts` cron lines verbatim — `*/5 * * * *`

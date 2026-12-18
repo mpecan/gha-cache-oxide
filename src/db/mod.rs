@@ -22,20 +22,26 @@
 //! Postgres SQL strings in `postgres.rs`. A bucket populated by the
 //! upstream server remains readable by this adapter and vice-versa.
 
+mod chunk_claims;
 pub mod entities;
+mod grants;
 pub mod id;
+mod matching;
+mod merge;
 mod mysql;
 mod postgres;
+mod reserve;
 mod sqlite;
 mod tx;
 
 use async_trait::async_trait;
 
 use crate::db::entities::{
-    CacheEntry, CacheEntryCoord, CacheEntryFilter, MatchRequest, MatchType, MatchedEntry,
-    MergeState, NewUpload, RepoUsage, StorageLocation, Upload,
+    CacheEntry, CacheEntryCoord, CacheEntryFilter, MatchRequest, MatchedEntry, MergeState,
+    NewUpload, RepoUsage, StorageLocation, Upload,
 };
 
+pub use chunk_claims::ChunkClaim;
 pub use mysql::MysqlDb;
 pub use postgres::PostgresDb;
 pub use sqlite::SqliteDb;
@@ -59,6 +65,9 @@ pub struct ScopeQuery<'a> {
     pub version: &'a str,
     pub scope: &'a str,
     pub repo_id: &'a str,
+    /// Compare keys byte for byte, letter case kept, even on a driver
+    /// whose default comparison folds case ([`MatchRules::Strict`](entities::MatchRules::Strict)).
+    pub case_sensitive: bool,
 }
 
 /// Database handle — the only interface the request path sees.
@@ -97,9 +106,26 @@ pub trait Db: Send + Sync {
 
     /// Inserts a new `uploads` row and returns the fully-populated entity.
     ///
+    /// Mints the row's `transferToken` (see
+    /// [`id::new_transfer_token`]): every reservation gets one, whatever
+    /// the profile, so the token is never caller-chosen.
+    ///
     /// # Errors
     /// Returns `sqlx::Error` on insert or read-back failure.
     async fn create_upload(&self, u: NewUpload<'_>) -> Result<Upload, sqlx::Error>;
+
+    /// As [`Self::create_upload`], but only while no upload is at
+    /// `u.coord` (compared as [`Self::find_upload_by_coord`] does with
+    /// `case_sensitive`), atomically: of concurrent reservations of one
+    /// coordinate exactly one inserts. `None` when an upload is there.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on lock, insert or read-back failure.
+    async fn reserve_upload(
+        &self,
+        u: NewUpload<'_>,
+        case_sensitive: bool,
+    ) -> Result<Option<Upload>, sqlx::Error>;
 
     /// Reads a row from `uploads` by primary key.
     ///
@@ -107,20 +133,55 @@ pub trait Db: Send + Sync {
     /// Returns `sqlx::Error` on query failure.
     async fn find_upload_by_id(&self, id: i64) -> Result<Option<Upload>, sqlx::Error>;
 
+    /// Reads a row from `uploads` by its `transferToken`, compared byte
+    /// for byte on every driver. Backs the `eventemper` profile's upload
+    /// address, which names the token instead of the numeric id.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on query failure.
+    async fn find_upload_by_transfer_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<Upload>, sqlx::Error>;
+
     /// Reads a row from `uploads` matching the given coordinates.
+    ///
+    /// With `case_sensitive` (the [`MatchRules::Strict`](entities::MatchRules::Strict) rules), `key`
+    /// and `scope` compare byte for byte even on a driver whose default
+    /// comparison folds letter case (`MySQL`); without it each driver
+    /// compares as it always has.
     ///
     /// # Errors
     /// Returns `sqlx::Error` on query failure.
     async fn find_upload_by_coord(
         &self,
         coord: CacheEntryCoord<'_>,
+        case_sensitive: bool,
+    ) -> Result<Option<Upload>, sqlx::Error>;
+
+    /// Reads the row from `uploads` at the given coordinates that task
+    /// `task_id` reserved, compared as [`Db::find_upload_by_coord`]
+    /// compares. Matrix siblings may each hold a row at one coordinate
+    /// (reservation is check-then-insert); this picks the caller's own,
+    /// never a sibling's (Eventemper spec, `TheCacheTokenCarriesTheScope`).
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on query failure.
+    async fn find_upload_by_coord_and_task(
+        &self,
+        coord: CacheEntryCoord<'_>,
+        case_sensitive: bool,
+        task_id: i64,
     ) -> Result<Option<Upload>, sqlx::Error>;
 
     /// Increments `startedPartUploadCount` for the given upload by one.
+    /// Returns `false` when the row is gone (finalised or reaped): the
+    /// caller must then not write the block, whose folder may already
+    /// back a committed entry.
     ///
     /// # Errors
     /// Returns `sqlx::Error` on update failure.
-    async fn increment_upload_started(&self, id: i64) -> Result<(), sqlx::Error>;
+    async fn increment_upload_started(&self, id: i64) -> Result<bool, sqlx::Error>;
 
     /// Increments `finishedPartUploadCount` and sets `lastPartUploadedAt`.
     ///
@@ -147,6 +208,18 @@ pub trait Db: Send + Sync {
     /// Returns `sqlx::Error` on update failure.
     async fn touch_upload(&self, id: i64, now_ms: i64) -> Result<bool, sqlx::Error>;
 
+    /// Takes or releases a chunk's claim on a first-version upload, or
+    /// starts its commit (`eventemper` profile; see [`ChunkClaim`] for
+    /// what each step does and what `true` means). Each is a
+    /// conditional update of the upload's row (in one transaction with
+    /// the claim's own row, for a chunk's claim), so a chunk's claim and
+    /// a commit's exclude each other across replicas.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on update failure.
+    async fn claim_upload_chunk(&self, id: i64, claim: ChunkClaim<'_>)
+    -> Result<bool, sqlx::Error>;
+
     // ---- storage locations --------------------------------------------
 
     /// Locates the `storage_locations` row backing the given cache entry.
@@ -170,6 +243,39 @@ pub trait Db: Send + Sync {
         location_id: &str,
         now_ms: i64,
     ) -> Result<(), sqlx::Error>;
+
+    // ---- download grants (`eventemper` download addresses) ------------
+
+    /// Mints a download grant for `cache_entry_id`, live until
+    /// `expires_at_ms`, and returns its token (128 bits, the id the
+    /// download address names). `None` when the entry is gone.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on insert failure.
+    async fn create_download_grant(
+        &self,
+        cache_entry_id: &str,
+        expires_at_ms: i64,
+    ) -> Result<Option<String>, sqlx::Error>;
+
+    /// The storage location behind the entry a grant names, while the
+    /// grant's `expiresAt` is after `now_ms`; `None` for an unknown,
+    /// expired or revoked grant. The token compares byte for byte.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on query failure.
+    async fn find_location_for_grant(
+        &self,
+        token: &str,
+        now_ms: i64,
+    ) -> Result<Option<StorageLocation>, sqlx::Error>;
+
+    /// Deletes every grant whose `expiresAt` is at or before `now_ms`;
+    /// returns how many. Run by `cleanup:uploads`.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on delete failure.
+    async fn delete_expired_download_grants(&self, now_ms: i64) -> Result<u64, sqlx::Error>;
 
     // ---- lazy-merge state (issue #15) ----------------------------------
 
@@ -498,14 +604,17 @@ pub trait Db: Send + Sync {
         q: &ScopeQuery<'_>,
     ) -> Result<Option<CacheEntry>, sqlx::Error>;
 
-    /// Looks up a cache entry matching `req` — exact primary, then
-    /// prefix primary, then (per scope, if `restore_keys` is
-    /// non-empty) each restore key's exact and prefix variants.
-    /// Returns the first hit together with a `MatchType`.
+    /// Looks up a cache entry matching `req` — per scope, in the order
+    /// given: exact primary, then prefix primary, then each restore
+    /// key's exact and prefix variants. Returns the first hit together
+    /// with a [`MatchType`](entities::MatchType).
     ///
-    /// Line-matches upstream `lib/storage.ts#matchCacheEntry`. The walk
-    /// is dialect-agnostic; only the two lookup queries differ per
-    /// driver.
+    /// Under [`MatchRules::Upstream`](entities::MatchRules::Upstream) this line-matches upstream
+    /// `lib/storage.ts#matchCacheEntry`, including its early return:
+    /// with empty `restore_keys` only the first scope is searched.
+    /// Under [`MatchRules::Strict`](entities::MatchRules::Strict) every scope is searched and keys
+    /// keep letter case. The walk is dialect-agnostic; only the two
+    /// lookup queries differ per driver.
     ///
     /// # Errors
     /// Returns `sqlx::Error` on any query failure.
@@ -513,44 +622,7 @@ pub trait Db: Send + Sync {
         &self,
         req: MatchRequest<'_>,
     ) -> Result<Option<MatchedEntry>, sqlx::Error> {
-        for scope in req.scopes {
-            let q = ScopeQuery {
-                version: req.version,
-                scope,
-                repo_id: req.repo_id,
-            };
-
-            if let Some(entry) = self.find_entry_by_exact_key(req.primary_key, &q).await? {
-                return Ok(Some(MatchedEntry {
-                    entry,
-                    match_type: MatchType::ExactPrimary,
-                }));
-            }
-            if let Some(entry) = self.find_entry_by_prefix_key(req.primary_key, &q).await? {
-                return Ok(Some(MatchedEntry {
-                    entry,
-                    match_type: MatchType::PrefixedPrimary,
-                }));
-            }
-            if req.restore_keys.is_empty() {
-                return Ok(None);
-            }
-            for rk in req.restore_keys {
-                if let Some(entry) = self.find_entry_by_exact_key(rk, &q).await? {
-                    return Ok(Some(MatchedEntry {
-                        entry,
-                        match_type: MatchType::ExactRestore,
-                    }));
-                }
-                if let Some(entry) = self.find_entry_by_prefix_key(rk, &q).await? {
-                    return Ok(Some(MatchedEntry {
-                        entry,
-                        match_type: MatchType::PrefixedRestore,
-                    }));
-                }
-            }
-        }
-        Ok(None)
+        matching::match_cache_entry(self, req).await
     }
 
     // ---- test escape hatch --------------------------------------------

@@ -46,6 +46,8 @@ impl DbTx for PostgresTx<'_> {
         coord: CacheEntryCoord<'_>,
         new_location_id: &str,
         now_ms: i64,
+        // `=` already compares byte for byte here.
+        _case_sensitive: bool,
     ) -> Result<Option<PreviousLocation>, sqlx::Error> {
         let existing: Option<(String, String, String)> = sqlx::query_as(
             "SELECT ce.id, ce.\"locationId\", sl.\"folderName\" \
@@ -61,6 +63,13 @@ impl DbTx for PostgresTx<'_> {
         .await?;
 
         if let Some((entry_id, old_location_id, old_folder_name)) = existing {
+            // Saving again keeps the entry's id. Repoint the entry first,
+            // so its row lock is taken before the revoke locks anything
+            // in `download_grants`: a lookup minting a grant takes a
+            // shared lock on the entry and then inserts a grant, and on
+            // MySQL a revoke run first (gap locks on the grants' entry
+            // index) deadlocks with it. Then revoke the download
+            // addresses handed out for the archive being replaced.
             sqlx::query(
                 "UPDATE cache_entries SET \"updatedAt\" = $1, \"locationId\" = $2 WHERE id = $3",
             )
@@ -69,6 +78,7 @@ impl DbTx for PostgresTx<'_> {
             .bind(&entry_id)
             .execute(&mut *self.tx)
             .await?;
+            crate::db::grants::postgres_revoke(&mut self.tx, &entry_id).await?;
             Ok(Some(PreviousLocation {
                 id: old_location_id,
                 folder_name: old_folder_name,
@@ -117,6 +127,22 @@ impl DbTx for PostgresTx<'_> {
             .bind(id)
             .execute(&mut *self.tx)
             .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn delete_settled_upload(
+        &mut self,
+        id: i64,
+        part_count: i64,
+    ) -> Result<bool, sqlx::Error> {
+        let done = sqlx::query(
+            "DELETE FROM uploads WHERE id = $1 AND \"startedPartUploadCount\" = $2 AND \"finishedPartUploadCount\" = $3",
+        )
+        .bind(id)
+        .bind(part_count)
+        .bind(part_count)
+        .execute(&mut *self.tx)
+        .await?;
         Ok(done.rows_affected() == 1)
     }
 

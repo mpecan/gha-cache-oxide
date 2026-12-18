@@ -83,6 +83,8 @@ async fn seed_upload(db: &dyn Db, seed: UploadSeed<'_>) {
         },
         folder_name: seed.folder,
         created_at_ms: seed.created_at_ms,
+        task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();

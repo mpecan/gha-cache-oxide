@@ -48,6 +48,14 @@ pub trait DbTx: Send {
     /// - If no row exists, a new `cache_entries` row is inserted
     ///   pointing at `new_location_id`, and `None` is returned.
     ///
+    /// With `case_sensitive` (the [`MatchRules::Strict`] rules) the
+    /// existing row must carry `key` and `scope` byte for byte, even on
+    /// a driver whose default comparison folds letter case (`MySQL`),
+    /// so a save never replaces an entry whose key or scope differs
+    /// only in case.
+    ///
+    /// [`MatchRules::Strict`]: crate::db::entities::MatchRules::Strict
+    ///
     /// # Errors
     /// Returns `sqlx::Error` on any SQL failure.
     async fn upsert_cache_entry(
@@ -55,6 +63,7 @@ pub trait DbTx: Send {
         coord: CacheEntryCoord<'_>,
         new_location_id: &str,
         now_ms: i64,
+        case_sensitive: bool,
     ) -> Result<Option<PreviousLocation>, sqlx::Error>;
 
     /// Deletes a `storage_locations` row by id inside this transaction.
@@ -83,6 +92,22 @@ pub trait DbTx: Send {
     /// # Errors
     /// Returns `sqlx::Error` on delete failure.
     async fn delete_upload(&mut self, id: i64) -> Result<bool, sqlx::Error>;
+
+    /// Deletes an `uploads` row only if no block is in flight and the
+    /// part count is still the one the caller validated:
+    /// `startedPartUploadCount = finishedPartUploadCount = part_count`.
+    /// Returns `true` iff the row was deleted. The finalize path uses it
+    /// as its claim, so a block admitted after validation (its
+    /// `startedPartUploadCount` bump landed first) stops the commit
+    /// instead of overwriting a part of the committed entry.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on delete failure.
+    async fn delete_settled_upload(
+        &mut self,
+        id: i64,
+        part_count: i64,
+    ) -> Result<bool, sqlx::Error>;
 
     /// Deletes an `uploads` row only if the staleness predicate the
     /// background `cleanup:uploads` task uses still holds at delete

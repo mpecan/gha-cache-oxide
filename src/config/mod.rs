@@ -8,6 +8,8 @@
 pub mod db;
 mod env;
 pub mod error;
+mod listen;
+mod profile;
 pub mod secret;
 pub mod storage;
 mod test_defaults;
@@ -16,9 +18,13 @@ mod test_defaults;
 mod app_config_tests;
 #[cfg(test)]
 mod env_test;
+#[cfg(test)]
+mod profile_env_tests;
 
 pub use db::{DbConfig, MysqlConfig, PostgresConfig};
 pub use error::ConfigError;
+pub use listen::TlsFiles;
+pub use profile::{GITHUB_ISSUER, GITHUB_JWKS_URL, ServiceProfile, TokenConfig};
 pub use secret::Secret;
 pub use storage::StorageConfig;
 
@@ -29,8 +35,29 @@ use url::Url;
 /// proposal for easier review.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
+    /// Deployment profile (`SERVICE_PROFILE`, `github` default or
+    /// `eventemper`). See [`ServiceProfile`].
+    pub service_profile: ServiceProfile,
+    /// How protocol-call bearer tokens are verified (`TOKEN_ISSUER`,
+    /// `TOKEN_JWKS_URL`, `TOKEN_AUDIENCE`). See [`TokenConfig`].
+    pub token: TokenConfig,
+    /// Base URL every transfer address (`signed_upload_url`,
+    /// `signed_download_url`, v1 `archiveLocation`) is built on. With
+    /// `TRANSFER_PORT` set it must name the transfer listener.
     pub api_base_url: Url,
+    /// Protocol listener port (`PORT`, default 3000): twirp, v1,
+    /// management, health and metrics, plus the transfer paths unless
+    /// `transfer_port` is set.
     pub port: u16,
+    /// Optional transfer listener port (`TRANSFER_PORT`). When set, a
+    /// second listener serves only the transfer paths (upload `PUT`,
+    /// download `GET`, which is also the v1 archive address) and
+    /// `/health`, and the protocol listener stops serving them. Not an
+    /// upstream knob.
+    pub transfer_port: Option<u16>,
+    /// Native TLS on every listener (`TLS_CERT_FILE` + `TLS_KEY_FILE`,
+    /// both or neither). `None` serves plain HTTP. Not an upstream knob.
+    pub tls: Option<TlsFiles>,
     pub log_format: LogFormat,
     pub cache_cleanup_older_than_days: u32,
     /// Opt-in expiry for entries that were **never** downloaded
@@ -89,6 +116,23 @@ pub struct AppConfig {
     /// off entirely. Not an upstream knob — upstream dropped v1 in
     /// v9.0.0 — see `src/routes/forgejo/mod.rs`.
     pub forgejo_cache_secret: Option<Secret>,
+    /// How long an unfinalised upload's address keeps accepting blocks
+    /// in the `eventemper` profile (`UPLOAD_TTL_SECONDS`, default 3600,
+    /// at least 1), measured from the reservation and checked on every
+    /// request, so it holds even before `cleanup:uploads` reaps the row
+    /// (Eventemper spec, `TransferAddresses`). No effect in the `github`
+    /// profile, whose upload addresses live until finalize or the reaper
+    /// removes them, as upstream's do. Not an upstream knob.
+    pub upload_ttl: std::time::Duration,
+    /// How long a download address keeps working after the lookup that
+    /// handed it out, in the `eventemper` profile (`DOWNLOAD_TTL_SECONDS`,
+    /// default 3600, at least 1). Each lookup mints its own address, a
+    /// database-backed grant (`download_grants`), so the bound holds
+    /// across restarts and replicas; saving again or removing the entry
+    /// ends its addresses at once (Eventemper spec, `TransferAddresses`).
+    /// No effect in the `github` profile, whose download address names
+    /// the entry id, as upstream's does. Not an upstream knob.
+    pub download_ttl: std::time::Duration,
     pub storage: StorageConfig,
     pub database: DbConfig,
 }
@@ -107,9 +151,15 @@ impl AppConfig {
     /// See [`ConfigError`] — every variant names the specific env var that
     /// produced it so operators can fix the misconfiguration directly.
     pub fn from_env() -> Result<Self, ConfigError> {
-        Ok(Self {
+        let service_profile = profile::parse_service_profile()?;
+        let port = parse_port()?;
+        let config = Self {
+            service_profile,
+            token: profile::parse_token_config(service_profile)?,
             api_base_url: env::required_url("API_BASE_URL")?,
-            port: parse_port()?,
+            port,
+            transfer_port: listen::parse_transfer_port(port)?,
+            tls: listen::parse_tls_files()?,
             log_format: parse_log_format()?,
             cache_cleanup_older_than_days: env::u32_or_default(
                 "CACHE_CLEANUP_OLDER_THAN_DAYS",
@@ -139,9 +189,36 @@ impl AppConfig {
             )?,
             proxy_max_request_body_bytes: parse_proxy_max_body()?,
             forgejo_cache_secret: env::optional_secret("FORGEJO_CACHE_SECRET"),
+            upload_ttl: parse_ttl("UPLOAD_TTL_SECONDS", DEFAULT_UPLOAD_TTL_SECONDS)?,
+            download_ttl: parse_ttl("DOWNLOAD_TTL_SECONDS", DEFAULT_DOWNLOAD_TTL_SECONDS)?,
             storage: StorageConfig::from_env()?,
             database: DbConfig::from_env()?,
-        })
+        };
+        listen::check_tls_base_url(config.tls.as_ref(), &config.api_base_url)?;
+        profile::validate_profile(&profile::ProfileInputs {
+            profile: config.service_profile,
+            api_base_url: &config.api_base_url,
+            token_jwks_url: &config.token.jwks_url,
+            skip_token_validation: config.skip_token_validation,
+            enable_direct_downloads: config.enable_direct_downloads,
+            forgejo_cache_secret_set: config.forgejo_cache_secret.is_some(),
+        })?;
+        Ok(config)
+    }
+
+    /// True in the `eventemper` profile.
+    #[must_use]
+    pub fn is_eventemper(&self) -> bool {
+        self.service_profile == ServiceProfile::Eventemper
+    }
+
+    /// The bound after which an upload address stops working:
+    /// `UPLOAD_TTL_SECONDS` in the `eventemper` profile, none in the
+    /// `github` profile (there the `cleanup:uploads` reaper alone ends
+    /// an upload, as upstream).
+    #[must_use]
+    pub fn upload_bound(&self) -> Option<std::time::Duration> {
+        self.is_eventemper().then_some(self.upload_ttl)
     }
 }
 
@@ -185,6 +262,24 @@ fn optional_positive_u32(var: &'static str, zero_reason: &str) -> Result<Option<
         }),
     }
 }
+
+/// Reads a transfer-address lifetime in seconds (`UPLOAD_TTL_SECONDS`,
+/// `DOWNLOAD_TTL_SECONDS`), `default` when unset. `0` is rejected: every
+/// address would be dead on arrival.
+fn parse_ttl(var: &'static str, default: u32) -> Result<std::time::Duration, ConfigError> {
+    let secs = optional_positive_u32(
+        var,
+        &format!("must be at least 1 (unset it for the {default}-second default)"),
+    )?
+    .unwrap_or(default);
+    Ok(std::time::Duration::from_secs(u64::from(secs)))
+}
+
+/// Default for `UPLOAD_TTL_SECONDS`.
+pub const DEFAULT_UPLOAD_TTL_SECONDS: u32 = 3600;
+
+/// Default for `DOWNLOAD_TTL_SECONDS`.
+pub const DEFAULT_DOWNLOAD_TTL_SECONDS: u32 = 3600;
 
 fn parse_port() -> Result<u16, ConfigError> {
     // PORT has a typed default; reuse env::optional's empty-as-missing rule,

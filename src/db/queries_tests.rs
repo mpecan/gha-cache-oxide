@@ -29,6 +29,8 @@ fn new_upload(id: i64, folder: &str) -> NewUpload<'_> {
         coord: coord(),
         folder_name: folder,
         created_at_ms: 1_700_000_000_000,
+        task_id: None,
+        cache_size: None,
     }
 }
 
@@ -69,6 +71,8 @@ async fn find_upload_by_coord_matches_scope_and_repo() {
         },
         folder_name: "f-a",
         created_at_ms: 0,
+        task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();
@@ -82,29 +86,37 @@ async fn find_upload_by_coord_matches_scope_and_repo() {
         },
         folder_name: "f-b",
         created_at_ms: 0,
+        task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();
 
     let hit = db
-        .find_upload_by_coord(CacheEntryCoord {
-            key: "k",
-            version: "v",
-            scope: "scope-B",
-            repo_id: "2",
-        })
+        .find_upload_by_coord(
+            CacheEntryCoord {
+                key: "k",
+                version: "v",
+                scope: "scope-B",
+                repo_id: "2",
+            },
+            false,
+        )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(hit.id, b);
 
     let miss = db
-        .find_upload_by_coord(CacheEntryCoord {
-            key: "k",
-            version: "v",
-            scope: "scope-nonexistent",
-            repo_id: "2",
-        })
+        .find_upload_by_coord(
+            CacheEntryCoord {
+                key: "k",
+                version: "v",
+                scope: "scope-nonexistent",
+                repo_id: "2",
+            },
+            false,
+        )
         .await
         .unwrap();
     assert!(miss.is_none());
@@ -229,7 +241,7 @@ async fn upsert_cache_entry_insert_path_returns_none() {
         .await
         .unwrap();
     let previous = tx
-        .upsert_cache_entry(coord(), "loc-new", 1_700_000_000_000)
+        .upsert_cache_entry(coord(), "loc-new", 1_700_000_000_000, false)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -250,7 +262,7 @@ async fn upsert_cache_entry_update_path_returns_previous_location() {
     tx.insert_storage_location("loc-old", "folder-old", 1)
         .await
         .unwrap();
-    tx.upsert_cache_entry(coord(), "loc-old", 1_000)
+    tx.upsert_cache_entry(coord(), "loc-old", 1_000, false)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -260,7 +272,7 @@ async fn upsert_cache_entry_update_path_returns_previous_location() {
         .await
         .unwrap();
     let previous = tx
-        .upsert_cache_entry(coord(), "loc-new", 2_000)
+        .upsert_cache_entry(coord(), "loc-new", 2_000, false)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -323,11 +335,17 @@ async fn empty_string_coords_round_trip() {
         coord: empty,
         folder_name: "fldr",
         created_at_ms: 0,
+        task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();
 
-    let u = db.find_upload_by_coord(empty).await.unwrap().unwrap();
+    let u = db
+        .find_upload_by_coord(empty, false)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(u.id, id);
     assert_eq!(u.key, "");
     assert_eq!(u.scope, "");
@@ -348,6 +366,8 @@ async fn find_upload_by_coord_discriminates_each_column() {
         coord: base,
         folder_name: "f",
         created_at_ms: 0,
+        task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();
@@ -371,12 +391,17 @@ async fn find_upload_by_coord_discriminates_each_column() {
         ),
     ] {
         assert!(
-            db.find_upload_by_coord(c).await.unwrap().is_none(),
+            db.find_upload_by_coord(c, false).await.unwrap().is_none(),
             "should miss on {label}"
         );
     }
 
-    assert!(db.find_upload_by_coord(base).await.unwrap().is_some());
+    assert!(
+        db.find_upload_by_coord(base, false)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]

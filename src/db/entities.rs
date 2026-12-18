@@ -101,6 +101,22 @@ pub struct Upload {
     pub finished_part_upload_count: i64,
     #[sqlx(rename = "startedPartUploadCount")]
     pub started_part_upload_count: i64,
+    /// The unguessable id the `eventemper` profile names in the upload
+    /// address (128 random bits as 32 lowercase hex characters). Minted
+    /// by [`Db::create_upload`](super::Db::create_upload) for every new
+    /// row; `None` only on rows reserved before migration 0003.
+    #[sqlx(rename = "transferToken")]
+    pub transfer_token: Option<String>,
+    /// The `task_id` of the task that reserved the upload. `None` in
+    /// the `github` profile.
+    #[sqlx(rename = "taskId")]
+    pub task_id: Option<i64>,
+    /// The archive size a first-version reservation declared
+    /// (`cacheSize`); a chunk reaching past it is refused. `None` when
+    /// the reservation gave none, and for every second-version or
+    /// Forgejo reservation.
+    #[sqlx(rename = "cacheSize")]
+    pub cache_size: Option<i64>,
 }
 
 /// Coordinates identifying a cache entry: `(key, version, scope, repo_id)`.
@@ -130,6 +146,12 @@ pub struct NewUpload<'a> {
     pub coord: CacheEntryCoord<'a>,
     pub folder_name: &'a str,
     pub created_at_ms: i64,
+    /// The reserving task's `task_id` (`eventemper` profile); `None`
+    /// binds the upload to no task (`github` profile, Forgejo dialect).
+    pub task_id: Option<i64>,
+    /// The archive size a first-version reservation declared; `None`
+    /// for every other reservation.
+    pub cache_size: Option<i64>,
 }
 
 /// Classifies how a `cache_entries` row was matched.
@@ -174,6 +196,34 @@ pub struct MatchRequest<'a> {
     pub version: &'a str,
     pub scopes: &'a [&'a str],
     pub repo_id: &'a str,
+    pub rules: MatchRules,
+}
+
+/// Which matching rules [`Db::match_cache_entry`](super::Db::match_cache_entry)
+/// applies. The walk order (per scope: primary exact, primary prefix,
+/// then each restore key exact and prefix; newest entry wins a try) is
+/// the same under both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MatchRules {
+    /// Upstream `lib/storage.ts#matchCacheEntry`: a lookup without
+    /// restore keys stops after the first scope, and keys compare under
+    /// the driver's own collation (`SQLite`'s `LIKE` and `MySQL`'s
+    /// default collation ignore letter case). The `github` profile.
+    #[default]
+    Upstream,
+    /// The Eventemper spec's `KeyMatching`: every scope is searched,
+    /// a lookup without restore keys included, and keys compare as
+    /// written, letter case kept, on every driver. The `eventemper`
+    /// profile.
+    Strict,
+}
+
+impl MatchRules {
+    /// Whether key comparisons must keep letter case on drivers whose
+    /// default comparison folds it.
+    pub const fn case_sensitive(self) -> bool {
+        matches!(self, Self::Strict)
+    }
 }
 
 /// Filter passed to

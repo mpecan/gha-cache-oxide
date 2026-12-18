@@ -44,7 +44,7 @@ use base64::Engine;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use gha_cache_oxide::auth::{AuthError, JwkEntry, JwksCache, JwksFetcher};
 use gha_cache_oxide::config::{AppConfig, DbConfig, StorageConfig};
-use gha_cache_oxide::db::entities::{CacheEntryCoord, MatchRequest};
+use gha_cache_oxide::db::entities::{CacheEntryCoord, MatchRequest, MatchRules};
 use gha_cache_oxide::db::{Db, SqliteDb};
 use gha_cache_oxide::state::AppState;
 use gha_cache_oxide::storage::{FilesystemAdapter, StorageAdapter};
@@ -412,6 +412,7 @@ fn match_cache_entry_bench(c: &mut Criterion) {
                         version: VERSION,
                         scopes: &scopes,
                         repo_id: REPO_ID,
+                        rules: MatchRules::Upstream,
                     };
                     db.match_cache_entry(req).await.unwrap();
                 }
@@ -435,6 +436,7 @@ fn match_cache_entry_bench(c: &mut Criterion) {
                         version: VERSION,
                         scopes: &scopes,
                         repo_id: REPO_ID,
+                        rules: MatchRules::Upstream,
                     };
                     let m = db.match_cache_entry(req).await.unwrap();
                     assert!(m.is_some(), "expected hit on seeded key");

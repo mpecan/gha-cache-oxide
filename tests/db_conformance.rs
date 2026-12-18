@@ -286,6 +286,10 @@ pub async fn run_conformance_suite(db: &dyn Db) {
     scenarios::find_upload_by_coord_discriminates_each_field(db).await;
     scenarios::update_helpers_are_noops_on_unknown_ids(db).await;
     scenarios::upload_claim_and_touch_report_row_presence(db).await;
+    scenarios::transfer_token_resolves_byte_for_byte(db).await;
+    scenarios::coord_and_task_lookup_picks_the_callers_row(db).await;
+    scenarios::reserved_cache_size_round_trips(db).await;
+    scenarios::started_bump_and_settled_delete_report_the_row(db).await;
     scenarios::find_location_for_entry_join(db).await;
     scenarios::touch_location_downloaded_sets_timestamp(db).await;
     scenarios::upsert_cache_entry_insert_then_update(db).await;
@@ -296,6 +300,10 @@ pub async fn run_conformance_suite(db: &dyn Db) {
     scenarios::match_cache_entry_returns_none_when_no_match(db).await;
     scenarios::match_cache_entry_first_scope_short_circuits_without_restore_keys(db).await;
     scenarios::match_cache_entry_first_scope_wins(db).await;
+    scenarios::strict_match_searches_every_scope_without_restore_keys(db).await;
+    scenarios::strict_match_newest_wins_within_a_try(db).await;
+    scenarios::strict_match_keeps_letter_case(db).await;
+    scenarios::strict_save_keeps_key_and_scope_case(db).await;
     scenarios::finalize_transaction_rollback_is_atomic(db).await;
     scenarios::finalize_transaction_full_commit_shape(db).await;
     scenarios::deleting_storage_location_cascades_to_cache_entry(db).await;
@@ -321,6 +329,11 @@ pub async fn run_conformance_suite(db: &dyn Db) {
     scenarios::find_cache_entry_by_id_returns_row_or_none(db).await;
     scenarios::find_storage_location_by_id_returns_row_or_none(db).await;
     scenarios::delete_cache_entries_by_filter_narrows_and_counts(db).await;
+    scenarios::download_grant_resolves_until_it_expires(db).await;
+    scenarios::download_grant_for_a_missing_entry_is_none(db).await;
+    scenarios::download_grants_are_revoked_when_the_entry_is_replaced(db).await;
+    scenarios::download_grants_go_with_their_entry(db).await;
+    scenarios::delete_expired_download_grants_reaps_only_expired(db).await;
 }
 
 // ------------------------------------------------------------------------
@@ -363,9 +376,15 @@ db_conformance_cases!(
     sqlite,
     sqlite_setup,
     upload_lifecycle_round_trip,
+    reserve_upload_refuses_a_taken_coordinate,
+    concurrent_reservations_insert_exactly_one,
     find_upload_by_coord_discriminates_each_field,
     update_helpers_are_noops_on_unknown_ids,
     upload_claim_and_touch_report_row_presence,
+    transfer_token_resolves_byte_for_byte,
+    coord_and_task_lookup_picks_the_callers_row,
+    reserved_cache_size_round_trips,
+    started_bump_and_settled_delete_report_the_row,
     find_location_for_entry_join,
     touch_location_downloaded_sets_timestamp,
     upsert_cache_entry_insert_then_update,
@@ -376,6 +395,10 @@ db_conformance_cases!(
     match_cache_entry_returns_none_when_no_match,
     match_cache_entry_first_scope_short_circuits_without_restore_keys,
     match_cache_entry_first_scope_wins,
+    strict_match_searches_every_scope_without_restore_keys,
+    strict_match_newest_wins_within_a_try,
+    strict_match_keeps_letter_case,
+    strict_save_keeps_key_and_scope_case,
     finalize_transaction_rollback_is_atomic,
     finalize_transaction_full_commit_shape,
     deleting_storage_location_cascades_to_cache_entry,
@@ -401,6 +424,16 @@ db_conformance_cases!(
     find_cache_entry_by_id_returns_row_or_none,
     find_storage_location_by_id_returns_row_or_none,
     delete_cache_entries_by_filter_narrows_and_counts,
+    download_grant_resolves_until_it_expires,
+    download_grant_for_a_missing_entry_is_none,
+    download_grants_are_revoked_when_the_entry_is_replaced,
+    download_grants_go_with_their_entry,
+    delete_expired_download_grants_reaps_only_expired,
+    chunk_claims_exclude_a_commit,
+    a_release_frees_only_its_own_claim,
+    chunk_claims_on_a_gone_upload_are_false,
+    concurrent_chunk_claims_and_commit_exclude,
+    saves_again_racing_mints_all_succeed,
 );
 
 db_conformance_cases!(
@@ -408,9 +441,15 @@ db_conformance_cases!(
     postgres_setup,
     ignore: "requires DATABASE_URL + running Postgres; `cargo test -- --ignored`",
     upload_lifecycle_round_trip,
+    reserve_upload_refuses_a_taken_coordinate,
+    concurrent_reservations_insert_exactly_one,
     find_upload_by_coord_discriminates_each_field,
     update_helpers_are_noops_on_unknown_ids,
     upload_claim_and_touch_report_row_presence,
+    transfer_token_resolves_byte_for_byte,
+    coord_and_task_lookup_picks_the_callers_row,
+    reserved_cache_size_round_trips,
+    started_bump_and_settled_delete_report_the_row,
     find_location_for_entry_join,
     touch_location_downloaded_sets_timestamp,
     upsert_cache_entry_insert_then_update,
@@ -421,6 +460,10 @@ db_conformance_cases!(
     match_cache_entry_returns_none_when_no_match,
     match_cache_entry_first_scope_short_circuits_without_restore_keys,
     match_cache_entry_first_scope_wins,
+    strict_match_searches_every_scope_without_restore_keys,
+    strict_match_newest_wins_within_a_try,
+    strict_match_keeps_letter_case,
+    strict_save_keeps_key_and_scope_case,
     finalize_transaction_rollback_is_atomic,
     finalize_transaction_full_commit_shape,
     deleting_storage_location_cascades_to_cache_entry,
@@ -446,6 +489,18 @@ db_conformance_cases!(
     find_cache_entry_by_id_returns_row_or_none,
     find_storage_location_by_id_returns_row_or_none,
     delete_cache_entries_by_filter_narrows_and_counts,
+    download_grant_resolves_until_it_expires,
+    download_grant_for_a_missing_entry_is_none,
+    download_grants_are_revoked_when_the_entry_is_replaced,
+    download_grants_go_with_their_entry,
+    delete_expired_download_grants_reaps_only_expired,
+    chunk_claims_exclude_a_commit,
+    a_release_frees_only_its_own_claim,
+    chunk_claims_on_a_gone_upload_are_false,
+    concurrent_chunk_claims_and_commit_exclude,
+    saves_again_racing_mints_all_succeed,
+    grant_minted_during_a_save_again_dies_with_it,
+    grant_minted_during_a_removal_is_a_miss,
 );
 
 db_conformance_cases!(
@@ -453,9 +508,15 @@ db_conformance_cases!(
     mysql_setup,
     ignore: "requires DATABASE_URL + running MySQL; `cargo test -- --ignored`",
     upload_lifecycle_round_trip,
+    reserve_upload_refuses_a_taken_coordinate,
+    concurrent_reservations_insert_exactly_one,
     find_upload_by_coord_discriminates_each_field,
     update_helpers_are_noops_on_unknown_ids,
     upload_claim_and_touch_report_row_presence,
+    transfer_token_resolves_byte_for_byte,
+    coord_and_task_lookup_picks_the_callers_row,
+    reserved_cache_size_round_trips,
+    started_bump_and_settled_delete_report_the_row,
     find_location_for_entry_join,
     touch_location_downloaded_sets_timestamp,
     upsert_cache_entry_insert_then_update,
@@ -466,6 +527,10 @@ db_conformance_cases!(
     match_cache_entry_returns_none_when_no_match,
     match_cache_entry_first_scope_short_circuits_without_restore_keys,
     match_cache_entry_first_scope_wins,
+    strict_match_searches_every_scope_without_restore_keys,
+    strict_match_newest_wins_within_a_try,
+    strict_match_keeps_letter_case,
+    strict_save_keeps_key_and_scope_case,
     finalize_transaction_rollback_is_atomic,
     finalize_transaction_full_commit_shape,
     deleting_storage_location_cascades_to_cache_entry,
@@ -491,6 +556,17 @@ db_conformance_cases!(
     find_cache_entry_by_id_returns_row_or_none,
     find_storage_location_by_id_returns_row_or_none,
     delete_cache_entries_by_filter_narrows_and_counts,
+    download_grant_resolves_until_it_expires,
+    download_grant_for_a_missing_entry_is_none,
+    download_grants_are_revoked_when_the_entry_is_replaced,
+    download_grants_go_with_their_entry,
+    delete_expired_download_grants_reaps_only_expired,
+    chunk_claims_exclude_a_commit,
+    a_release_frees_only_its_own_claim,
+    chunk_claims_on_a_gone_upload_are_false,
+    concurrent_chunk_claims_and_commit_exclude,
+    saves_again_racing_mints_all_succeed,
+    grant_minted_during_a_removal_is_a_miss,
 );
 
 /// Smoke test for the programmatic runner — `SQLite` entry point always

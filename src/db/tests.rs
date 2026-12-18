@@ -26,7 +26,35 @@ async fn migrations_produce_expected_tables() {
 
     assert_eq!(
         tables,
-        vec!["cache_entries", "storage_locations", "uploads"]
+        vec![
+            "cache_entries",
+            "download_grants",
+            "storage_locations",
+            "upload_chunk_claims",
+            "uploads"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn download_grants_foreign_key_is_on_delete_cascade() {
+    let db = SqliteDb::connect_in_memory().await.unwrap();
+    db.migrate().await.unwrap();
+    let pool = db.as_sqlite_pool().expect("sqlite pool exposed");
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT \"table\", \"from\", \"on_delete\" FROM pragma_foreign_key_list('download_grants')",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        rows,
+        vec![(
+            "cache_entries".to_owned(),
+            "cacheEntryId".to_owned(),
+            "CASCADE".to_owned()
+        )]
     );
 }
 

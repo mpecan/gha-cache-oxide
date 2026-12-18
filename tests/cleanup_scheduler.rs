@@ -108,6 +108,8 @@ async fn seed_stale_upload(db: &Arc<dyn Db>) -> i64 {
         },
         folder_name: "fldr-up",
         created_at_ms: 0,
+        task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();
@@ -183,6 +185,8 @@ async fn scheduler_runs_then_cancels_cleanly() {
         folder_name: "fldr-sched",
         // createdAt = 0 → unconditionally older than the 1-min cutoff.
         created_at_ms: 0,
+        task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();
@@ -344,6 +348,8 @@ async fn scheduler_keeps_running_when_storage_fails() {
         },
         folder_name: "fldr-sched-fail",
         created_at_ms: 0,
+        task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();

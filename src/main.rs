@@ -26,6 +26,15 @@ async fn main() -> anyhow::Result<()> {
     // this is safe. Drop to info so it surfaces at the default log level.
     tracing::info!(?config, "resolved configuration");
 
+    // Read the TLS files before touching the database or binding a
+    // port: a bad certificate or key fails startup, not a handshake.
+    let tls = config
+        .tls
+        .as_ref()
+        .map(gha_cache_oxide::server::tls::load)
+        .transpose()
+        .context("loading TLS certificate and key")?;
+
     let db = connect_db(&config.database).await?;
     db.migrate().await.context("running database migrations")?;
     tracing::info!("database ready");
@@ -60,27 +69,27 @@ async fn main() -> anyhow::Result<()> {
 
     // JWKS cache is lazy: first incoming request triggers the initial
     // fetch. Doing it here avoids blocking startup on an external host.
-    let jwks = Arc::new(JwksCache::new(Arc::new(HttpJwksFetcher::github_default())));
+    let fetcher =
+        HttpJwksFetcher::new(config.token.jwks_url.clone()).context("building JWKS client")?;
+    let jwks = Arc::new(JwksCache::new(Arc::new(fetcher)));
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
+    let protocol_addr = SocketAddr::from(([0, 0, 0, 0], config.port));
+    let transfer_addr = config
+        .transfer_port
+        .map(|port| SocketAddr::from(([0, 0, 0, 0], port)));
     let state = AppState::new(db, storage, jwks, config);
-    // Hold a tracker clone so we can drain in-flight merges after
-    // axum::serve returns; `state` itself is consumed by `build_app`.
-    let state_merges_clone = state.merges.clone();
-    let app = gha_cache_oxide::build_app(state);
-    let listener = TcpListener::bind(addr)
+    // Hold a tracker clone so we can drain in-flight merges after the
+    // listeners stop; `state` itself is moved into the routers.
+    let merge_tracker = state.merges.clone();
+    let (protocol_app, transfer_app) = gha_cache_oxide::server::build_listener_apps(&state);
+    let mut listeners = vec![bind("protocol", protocol_addr, protocol_app).await?];
+    if let (Some(addr), Some(app)) = (transfer_addr, transfer_app) {
+        listeners.push(bind("transfer", addr, app).await?);
+    }
+    // One shutdown signal drains every listener.
+    gha_cache_oxide::server::serve(listeners, tls, shutdown_signal())
         .await
-        .with_context(|| format!("binding TCP listener on {addr}"))?;
-
-    tracing::info!(%addr, "gha-cache-oxide listening");
-    // Clone the tracker so the server can still close it after serve()
-    // returns. `merges` lives on `AppState` which was moved into the
-    // router; we keep our own handle for the post-serve drain.
-    let merge_tracker = state_merges_clone;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("axum::serve terminated with an error")?;
+        .context("server terminated with an error")?;
 
     // Port of upstream's `nitro.hooks.hook('close', () =>
     // storage.waitForOngoingMerges())` in `plugins/setup.ts`.
@@ -105,10 +114,20 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn bind(
+    name: &'static str,
+    addr: SocketAddr,
+    app: axum::Router,
+) -> anyhow::Result<gha_cache_oxide::server::Listener> {
+    let tcp = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("binding {name} listener on {addr}"))?;
+    Ok(gha_cache_oxide::server::Listener { name, tcp, app })
+}
+
 /// Completes when the process receives a shutdown signal: `SIGINT`
 /// (Ctrl-C) on every platform, plus `SIGTERM` on Unix. Either closes
-/// the listener so axum stops accepting new connections; the
-/// `serve(...).with_graceful_shutdown(...)` future returns once the
+/// every listener to new connections; `server::serve` returns once the
 /// in-flight requests drain.
 async fn shutdown_signal() {
     let ctrl_c = async {

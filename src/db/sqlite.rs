@@ -15,6 +15,7 @@ use super::entities::{
     CacheEntry, CacheEntryCoord, CacheEntryFilter, MergeState, NewUpload, RepoUsage,
     StorageLocation, Upload,
 };
+use super::id::new_transfer_token;
 use super::{Db, DbError, DbTx, ScopeQuery, escape_like_pattern};
 
 /// SQLite-backed [`Db`]. Wraps an `sqlx::SqlitePool`.
@@ -80,8 +81,10 @@ impl Db for SqliteDb {
 
     async fn create_upload(&self, u: NewUpload<'_>) -> Result<Upload, sqlx::Error> {
         sqlx::query(
-            "INSERT INTO uploads (id, key, version, scope, repoId, createdAt, folderName) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO uploads \
+             (id, key, version, scope, repoId, createdAt, folderName, transferToken, taskId, \
+              cacheSize) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(u.id)
         .bind(u.coord.key)
@@ -90,12 +93,27 @@ impl Db for SqliteDb {
         .bind(u.coord.repo_id)
         .bind(u.created_at_ms)
         .bind(u.folder_name)
+        .bind(new_transfer_token())
+        .bind(u.task_id)
+        .bind(u.cache_size)
         .execute(&self.pool)
         .await?;
 
         self.find_upload_by_id(u.id)
             .await?
             .ok_or(sqlx::Error::RowNotFound)
+    }
+
+    async fn reserve_upload(
+        &self,
+        u: NewUpload<'_>,
+        // `=` already compares byte for byte here.
+        _case_sensitive: bool,
+    ) -> Result<Option<Upload>, sqlx::Error> {
+        if !super::reserve::sqlite(&self.pool, &u).await? {
+            return Ok(None);
+        }
+        self.find_upload_by_id(u.id).await
     }
 
     async fn find_upload_by_id(&self, id: i64) -> Result<Option<Upload>, sqlx::Error> {
@@ -105,9 +123,21 @@ impl Db for SqliteDb {
             .await
     }
 
+    async fn find_upload_by_transfer_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<Upload>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM uploads WHERE transferToken = ?")
+            .bind(token)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
     async fn find_upload_by_coord(
         &self,
         coord: CacheEntryCoord<'_>,
+        // `=` already compares byte for byte here.
+        _case_sensitive: bool,
     ) -> Result<Option<Upload>, sqlx::Error> {
         sqlx::query_as(
             "SELECT * FROM uploads WHERE key = ? AND version = ? AND scope = ? AND repoId = ?",
@@ -120,14 +150,34 @@ impl Db for SqliteDb {
         .await
     }
 
-    async fn increment_upload_started(&self, id: i64) -> Result<(), sqlx::Error> {
-        sqlx::query(
+    async fn find_upload_by_coord_and_task(
+        &self,
+        coord: CacheEntryCoord<'_>,
+        // `=` already compares byte for byte here.
+        _case_sensitive: bool,
+        task_id: i64,
+    ) -> Result<Option<Upload>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT * FROM uploads \
+             WHERE key = ? AND version = ? AND scope = ? AND repoId = ? AND taskId = ?",
+        )
+        .bind(coord.key)
+        .bind(coord.version)
+        .bind(coord.scope)
+        .bind(coord.repo_id)
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn increment_upload_started(&self, id: i64) -> Result<bool, sqlx::Error> {
+        let done = sqlx::query(
             "UPDATE uploads SET startedPartUploadCount = startedPartUploadCount + 1 WHERE id = ?",
         )
         .bind(id)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(done.rows_affected() == 1)
     }
 
     async fn increment_upload_finished(&self, id: i64, now_ms: i64) -> Result<(), sqlx::Error> {
@@ -150,6 +200,14 @@ impl Db for SqliteDb {
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    async fn claim_upload_chunk(
+        &self,
+        id: i64,
+        claim: super::ChunkClaim<'_>,
+    ) -> Result<bool, sqlx::Error> {
+        super::chunk_claims::sqlite(&self.pool, id, claim).await
     }
 
     async fn delete_upload(&self, id: i64) -> Result<bool, sqlx::Error> {
@@ -187,63 +245,48 @@ impl Db for SqliteDb {
         Ok(())
     }
 
+    async fn create_download_grant(
+        &self,
+        cache_entry_id: &str,
+        expires_at_ms: i64,
+    ) -> Result<Option<String>, sqlx::Error> {
+        super::grants::sqlite_create(&self.pool, cache_entry_id, expires_at_ms).await
+    }
+
+    async fn find_location_for_grant(
+        &self,
+        token: &str,
+        now_ms: i64,
+    ) -> Result<Option<StorageLocation>, sqlx::Error> {
+        super::grants::sqlite_resolve(&self.pool, token, now_ms).await
+    }
+
+    async fn delete_expired_download_grants(&self, now_ms: i64) -> Result<u64, sqlx::Error> {
+        super::grants::sqlite_delete_expired(&self.pool, now_ms).await
+    }
+
     async fn try_mark_merge_started(
         &self,
         location_id: &str,
         now_ms: i64,
     ) -> Result<bool, sqlx::Error> {
-        let rows = sqlx::query(
-            "UPDATE storage_locations SET mergeStartedAt = ? \
-             WHERE id = ? AND mergeStartedAt IS NULL AND mergedAt IS NULL",
-        )
-        .bind(now_ms)
-        .bind(location_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(rows == 1)
+        super::merge::sqlite_try_mark_merge_started(&self.pool, location_id, now_ms).await
     }
 
     async fn mark_merged(&self, location_id: &str, now_ms: i64) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE storage_locations SET mergedAt = ? WHERE id = ?")
-            .bind(now_ms)
-            .bind(location_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        super::merge::sqlite_mark_merged(&self.pool, location_id, now_ms).await
     }
 
     async fn reset_merge_flags(&self, location_id: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE storage_locations SET mergeStartedAt = NULL, mergedAt = NULL WHERE id = ?",
-        )
-        .bind(location_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        super::merge::sqlite_reset_merge_flags(&self.pool, location_id).await
     }
 
     async fn get_merge_state(&self, location_id: &str) -> Result<Option<MergeState>, sqlx::Error> {
-        sqlx::query_as::<_, MergeState>(
-            "SELECT mergeStartedAt, mergedAt FROM storage_locations WHERE id = ?",
-        )
-        .bind(location_id)
-        .fetch_optional(&self.pool)
-        .await
+        super::merge::sqlite_get_merge_state(&self.pool, location_id).await
     }
 
     async fn clear_stale_merge_claims(&self, cutoff_ms: i64) -> Result<u64, sqlx::Error> {
-        let rows = sqlx::query(
-            "UPDATE storage_locations SET mergeStartedAt = NULL \
-             WHERE mergeStartedAt IS NOT NULL \
-               AND mergedAt IS NULL \
-               AND mergeStartedAt < ?",
-        )
-        .bind(cutoff_ms)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(rows)
+        super::merge::sqlite_clear_stale_merge_claims(&self.pool, cutoff_ms).await
     }
 
     async fn find_stale_uploads(
@@ -546,17 +589,30 @@ impl Db for SqliteDb {
         q: &ScopeQuery<'_>,
     ) -> Result<Option<CacheEntry>, sqlx::Error> {
         let pattern = format!("{}%", escape_like_pattern(key));
-        sqlx::query_as(
+        // SQLite's `LIKE` folds ASCII case. Strict matching keeps the
+        // `LIKE` (a superset) and adds a case-kept prefix comparison;
+        // `substr` and `length` both count characters on TEXT.
+        let sql = if q.case_sensitive {
             "SELECT * FROM cache_entries \
-             WHERE key LIKE ? ESCAPE '\\' AND version = ? AND scope = ? AND repoId = ? \
-             ORDER BY updatedAt DESC LIMIT 1",
-        )
-        .bind(&pattern)
-        .bind(q.version)
-        .bind(q.scope)
-        .bind(q.repo_id)
-        .fetch_optional(&self.pool)
-        .await
+             WHERE key LIKE ?1 ESCAPE '\\' AND version = ?2 AND scope = ?3 AND repoId = ?4 \
+             AND substr(key, 1, length(?5)) = ?5 \
+             ORDER BY updatedAt DESC LIMIT 1"
+        } else {
+            "SELECT * FROM cache_entries \
+             WHERE key LIKE ?1 ESCAPE '\\' AND version = ?2 AND scope = ?3 AND repoId = ?4 \
+             ORDER BY updatedAt DESC LIMIT 1"
+        };
+        let query = sqlx::query_as(sql)
+            .bind(&pattern)
+            .bind(q.version)
+            .bind(q.scope)
+            .bind(q.repo_id);
+        let query = if q.case_sensitive {
+            query.bind(key)
+        } else {
+            query
+        };
+        query.fetch_optional(&self.pool).await
     }
 
     fn as_sqlite_pool(&self) -> Option<&SqlitePool> {

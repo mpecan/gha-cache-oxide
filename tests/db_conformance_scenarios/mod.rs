@@ -10,19 +10,29 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
+mod chunk_claims;
 mod cleanup;
+mod grant_races;
+mod grants;
 mod management;
+mod matching;
 mod recovery;
 mod size;
 mod uploads;
+pub use chunk_claims::*;
 pub use cleanup::*;
+pub use grant_races::*;
+pub use grants::*;
 pub use management::*;
+pub use matching::*;
 pub use recovery::*;
 pub use size::*;
 pub use uploads::*;
 
 use gha_cache_oxide::db::Db;
-use gha_cache_oxide::db::entities::{CacheEntryCoord, MatchRequest, MatchType, NewUpload};
+use gha_cache_oxide::db::entities::{
+    CacheEntryCoord, MatchRequest, MatchRules, MatchType, NewUpload,
+};
 use gha_cache_oxide::db::id::{new_upload_id, new_uuid};
 
 /// Each scenario that touches `cache_entries` uses its own `scope`
@@ -36,96 +46,6 @@ const fn scoped_coord(scope: &str) -> CacheEntryCoord<'_> {
         scope,
         repo_id: "42",
     }
-}
-
-/// End-to-end upload lifecycle: `create_upload` → `find_upload_by_id`
-/// → `find_upload_by_coord` → started/finished counters diverge as
-/// rounds of increments land → `delete_upload` removes the row.
-/// Rolls the full set of `Db::*_upload*` helpers into one scenario
-/// so a failing driver can't hide behind partial coverage.
-pub async fn upload_lifecycle_round_trip(db: &dyn Db) {
-    let id = new_upload_id();
-    let coord = scoped_coord("scn-upload-lifecycle");
-    let inserted = db
-        .create_upload(NewUpload {
-            id,
-            coord,
-            folder_name: "fldr-1",
-            created_at_ms: 1_700_000_000_000,
-        })
-        .await
-        .unwrap();
-    assert_eq!(inserted.id, id);
-    assert_eq!(inserted.started_part_upload_count, 0);
-    assert_eq!(inserted.finished_part_upload_count, 0);
-    assert!(inserted.last_part_uploaded_at.is_none());
-
-    let fetched = db.find_upload_by_id(id).await.unwrap().unwrap();
-    assert_eq!(fetched.id, id);
-    assert_eq!(fetched.folder_name, "fldr-1");
-
-    let by_coord = db.find_upload_by_coord(coord).await.unwrap().unwrap();
-    assert_eq!(by_coord.id, id);
-
-    db.increment_upload_started(id).await.unwrap();
-    db.increment_upload_started(id).await.unwrap();
-    db.increment_upload_finished(id, 1_700_000_500_000)
-        .await
-        .unwrap();
-
-    let after = db.find_upload_by_id(id).await.unwrap().unwrap();
-    assert_eq!(after.started_part_upload_count, 2);
-    assert_eq!(after.finished_part_upload_count, 1);
-    assert_eq!(after.last_part_uploaded_at, Some(1_700_000_500_000));
-
-    db.delete_upload(id).await.unwrap();
-    assert!(db.find_upload_by_id(id).await.unwrap().is_none());
-}
-
-/// `find_upload_by_coord`'s `WHERE` clause must discriminate on all
-/// four fields independently. Flipping any one to a value not in the
-/// DB must miss, even when the other three match.
-pub async fn find_upload_by_coord_discriminates_each_field(db: &dyn Db) {
-    let id = new_upload_id();
-    let base = CacheEntryCoord {
-        key: "K",
-        version: "V",
-        scope: "scn-upload-discrim",
-        repo_id: "R",
-    };
-    db.create_upload(NewUpload {
-        id,
-        coord: base,
-        folder_name: "f",
-        created_at_ms: 0,
-    })
-    .await
-    .unwrap();
-
-    for (label, c) in [
-        ("wrong key", CacheEntryCoord { key: "X", ..base }),
-        (
-            "wrong version",
-            CacheEntryCoord {
-                version: "X",
-                ..base
-            },
-        ),
-        ("wrong scope", CacheEntryCoord { scope: "X", ..base }),
-        (
-            "wrong repo_id",
-            CacheEntryCoord {
-                repo_id: "X",
-                ..base
-            },
-        ),
-    ] {
-        assert!(
-            db.find_upload_by_coord(c).await.unwrap().is_none(),
-            "should miss on {label}"
-        );
-    }
-    assert!(db.find_upload_by_coord(base).await.unwrap().is_some());
 }
 
 /// Seeds a `storage_locations` + `cache_entries` pair and reads the
@@ -211,7 +131,7 @@ pub async fn upsert_cache_entry_insert_then_update(db: &dyn Db) {
         .await
         .unwrap();
     let first = tx
-        .upsert_cache_entry(coord, "loc-upsert-old", 1_000)
+        .upsert_cache_entry(coord, "loc-upsert-old", 1_000, false)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -223,7 +143,7 @@ pub async fn upsert_cache_entry_insert_then_update(db: &dyn Db) {
         .await
         .unwrap();
     let previous = tx
-        .upsert_cache_entry(coord, "loc-upsert-new", 2_000)
+        .upsert_cache_entry(coord, "loc-upsert-new", 2_000, false)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -276,6 +196,7 @@ const fn match_req<'a>(
         version: "v1",
         scopes,
         repo_id: "r",
+        rules: MatchRules::Upstream,
     }
 }
 
@@ -394,7 +315,7 @@ pub async fn finalize_transaction_rollback_is_atomic(db: &dyn Db) {
         .await
         .unwrap();
     let _ = tx
-        .upsert_cache_entry(coord, "loc-rollback", 1_000)
+        .upsert_cache_entry(coord, "loc-rollback", 1_000, false)
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -407,6 +328,7 @@ pub async fn finalize_transaction_rollback_is_atomic(db: &dyn Db) {
             version: coord.version,
             scopes: &[coord.scope],
             repo_id: coord.repo_id,
+            rules: MatchRules::Upstream,
         })
         .await
         .unwrap();
@@ -439,6 +361,8 @@ pub async fn finalize_transaction_full_commit_shape(db: &dyn Db) {
         coord,
         folder_name: "folder-old",
         created_at_ms: 500,
+        task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();
@@ -448,7 +372,7 @@ pub async fn finalize_transaction_full_commit_shape(db: &dyn Db) {
         .await
         .unwrap();
     setup
-        .upsert_cache_entry(coord, "loc-old-full", 500)
+        .upsert_cache_entry(coord, "loc-old-full", 500, false)
         .await
         .unwrap();
     setup.commit().await.unwrap();
@@ -460,7 +384,7 @@ pub async fn finalize_transaction_full_commit_shape(db: &dyn Db) {
         .await
         .unwrap();
     let previous = tx
-        .upsert_cache_entry(coord, "loc-new-full", 1_000)
+        .upsert_cache_entry(coord, "loc-new-full", 1_000, false)
         .await
         .unwrap()
         .expect("existing coord → previous location returned");
@@ -481,6 +405,7 @@ pub async fn finalize_transaction_full_commit_shape(db: &dyn Db) {
             version: coord.version,
             scopes: &[coord.scope],
             repo_id: coord.repo_id,
+            rules: MatchRules::Upstream,
         })
         .await
         .unwrap()

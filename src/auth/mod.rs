@@ -6,14 +6,16 @@
 //! itself a JSON-encoded array) and the `repository_id` claim, and
 //! attaches a [`CacheScope`] to the request for downstream handlers.
 //!
-//! This module is not applied to any route in this PR — #8 is the first
-//! consumer. Issue #6 lands the middleware + state.
+//! The issuer, key set and (optional) audience come from
+//! [`crate::config::TokenConfig`]; the `github` profile defaults them
+//! to GitHub's. In the `eventemper` profile the token is the forge's
+//! cache token, which also carries `task_id`.
 
 mod jwks;
 mod middleware;
 
 pub use jwks::{HttpJwksFetcher, JwkEntry, JwksCache, JwksFetcher};
-pub use middleware::require_github_token;
+pub use middleware::{require_cache_token_v1, require_github_token};
 
 use serde::Deserialize;
 
@@ -32,6 +34,11 @@ pub struct ScopeEntry {
 pub struct CacheScope {
     pub scopes: Vec<ScopeEntry>,
     pub repo_id: String,
+    /// The `task_id` claim, parsed from decimal text. Always `Some` in
+    /// the `eventemper` profile; always `None` in the `github` profile.
+    /// Carried for binding uploads to the task that reserved them; this
+    /// field alone does not enforce that binding.
+    pub task_id: Option<i64>,
 }
 
 /// Errors raised by the auth pipeline. Every variant maps to HTTP 401.
@@ -57,6 +64,15 @@ pub enum AuthError {
     #[error("Token does not contain repository id")]
     MissingRepoId,
 
+    #[error("Token repository id is not a positive decimal integer")]
+    InvalidRepoId,
+
+    #[error("Token does not contain task id")]
+    MissingTaskId,
+
+    #[error("Token task id is not a positive decimal integer")]
+    InvalidTaskId,
+
     #[error("JWKS backend error: {0}")]
     JwksFetch(String),
 
@@ -71,4 +87,9 @@ pub(crate) struct Claims {
     /// string, then `JSON.parse`s it — we replicate that.
     pub(crate) ac: Option<String>,
     pub(crate) repository_id: Option<String>,
+    /// The forge task's id, which the `eventemper` profile requires as
+    /// decimal text. Held as raw JSON so the `github` profile, which
+    /// ignores the claim as it always has, still accepts a token that
+    /// carries it as a number or any other JSON type.
+    pub(crate) task_id: Option<serde_json::Value>,
 }

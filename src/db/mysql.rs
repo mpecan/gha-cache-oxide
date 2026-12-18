@@ -1,10 +1,9 @@
 //! `MySQL` driver: concrete [`Db`] / [`DbTx`] implementations and all
 //! `MySQL`-dialect SQL literals.
 //!
-//! Mirror of `postgres.rs` — the conformance suite is driver-agnostic,
-//! so the only per-dialect differences are the SQL literal flavour.
-//! A reviewer comparing the three drivers diffs this file against
-//! `postgres.rs` and `sqlite.rs` side-by-side.
+//! Mirror of `postgres.rs` (the conformance suite is driver-agnostic):
+//! only the SQL literal flavour differs. Download-grant queries live in
+//! `grants.rs`, lazy-merge state queries in `merge.rs`.
 //!
 //! # Column quoting
 //!
@@ -28,6 +27,7 @@ use super::entities::{
     CacheEntry, CacheEntryCoord, CacheEntryFilter, MergeState, NewUpload, RepoUsage,
     StorageLocation, Upload,
 };
+use super::id::new_transfer_token;
 use super::{Db, DbError, DbTx, ScopeQuery, escape_like_pattern};
 
 /// Match upstream's `connectionLimit: 10` for `MySQL` — same parity
@@ -58,6 +58,26 @@ impl MysqlDb {
     }
 }
 
+/// SQL suffix that makes a coordinate match keep letter case: the
+/// default utf8mb4 collation folds case (and accents) in `key = ?` and
+/// `scope = ?`, so strict matching ([`MatchRules::Strict`]) adds
+/// byte-wise comparisons next to the collation ones, which still let
+/// the indexes narrow. Takes the table alias prefix (`""` or `"ce."`);
+/// the caller binds `key` then `scope` once more.
+///
+/// [`MatchRules::Strict`]: super::entities::MatchRules::Strict
+macro_rules! bytewise_key_scope {
+    ($alias:literal) => {
+        concat!(
+            " AND CAST(",
+            $alias,
+            "`key` AS BINARY) = CAST(? AS BINARY) AND CAST(",
+            $alias,
+            "scope AS BINARY) = CAST(? AS BINARY)",
+        )
+    };
+}
+
 #[path = "mysql_tx.rs"]
 mod tx;
 pub use tx::MysqlTx;
@@ -76,8 +96,10 @@ impl Db for MysqlDb {
 
     async fn create_upload(&self, u: NewUpload<'_>) -> Result<Upload, sqlx::Error> {
         sqlx::query(
-            "INSERT INTO uploads (id, `key`, version, scope, `repoId`, `createdAt`, `folderName`) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO uploads \
+             (id, `key`, version, scope, `repoId`, `createdAt`, `folderName`, `transferToken`, `taskId`, \
+              `cacheSize`) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(u.id)
         .bind(u.coord.key)
@@ -86,12 +108,26 @@ impl Db for MysqlDb {
         .bind(u.coord.repo_id)
         .bind(u.created_at_ms)
         .bind(u.folder_name)
+        .bind(new_transfer_token())
+        .bind(u.task_id)
+        .bind(u.cache_size)
         .execute(&self.pool)
         .await?;
 
         self.find_upload_by_id(u.id)
             .await?
             .ok_or(sqlx::Error::RowNotFound)
+    }
+
+    async fn reserve_upload(
+        &self,
+        u: NewUpload<'_>,
+        case_sensitive: bool,
+    ) -> Result<Option<Upload>, sqlx::Error> {
+        if !super::reserve::mysql(&self.pool, &u, case_sensitive).await? {
+            return Ok(None);
+        }
+        self.find_upload_by_id(u.id).await
     }
 
     async fn find_upload_by_id(&self, id: i64) -> Result<Option<Upload>, sqlx::Error> {
@@ -101,29 +137,85 @@ impl Db for MysqlDb {
             .await
     }
 
+    async fn find_upload_by_transfer_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<Upload>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM uploads WHERE `transferToken` = ?")
+            .bind(token)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
     async fn find_upload_by_coord(
         &self,
         coord: CacheEntryCoord<'_>,
+        case_sensitive: bool,
     ) -> Result<Option<Upload>, sqlx::Error> {
-        sqlx::query_as(
-            "SELECT * FROM uploads WHERE `key` = ? AND version = ? AND scope = ? AND `repoId` = ?",
-        )
-        .bind(coord.key)
-        .bind(coord.version)
-        .bind(coord.scope)
-        .bind(coord.repo_id)
-        .fetch_optional(&self.pool)
-        .await
+        macro_rules! select_upload {
+            () => {
+                "SELECT * FROM uploads WHERE `key` = ? AND version = ? AND scope = ? AND `repoId` = ?"
+            };
+        }
+        let sql = if case_sensitive {
+            concat!(select_upload!(), bytewise_key_scope!(""))
+        } else {
+            select_upload!()
+        };
+        let query = sqlx::query_as(sql)
+            .bind(coord.key)
+            .bind(coord.version)
+            .bind(coord.scope)
+            .bind(coord.repo_id);
+        let query = if case_sensitive {
+            query.bind(coord.key).bind(coord.scope)
+        } else {
+            query
+        };
+        query.fetch_optional(&self.pool).await
     }
 
-    async fn increment_upload_started(&self, id: i64) -> Result<(), sqlx::Error> {
-        sqlx::query(
+    async fn find_upload_by_coord_and_task(
+        &self,
+        coord: CacheEntryCoord<'_>,
+        case_sensitive: bool,
+        task_id: i64,
+    ) -> Result<Option<Upload>, sqlx::Error> {
+        macro_rules! select_task_upload {
+            () => {
+                "SELECT * FROM uploads WHERE `key` = ? AND version = ? AND scope = ? \
+                 AND `repoId` = ? AND `taskId` = ?"
+            };
+        }
+        let sql = if case_sensitive {
+            concat!(select_task_upload!(), bytewise_key_scope!(""))
+        } else {
+            select_task_upload!()
+        };
+        let query = sqlx::query_as(sql)
+            .bind(coord.key)
+            .bind(coord.version)
+            .bind(coord.scope)
+            .bind(coord.repo_id)
+            .bind(task_id);
+        let query = if case_sensitive {
+            query.bind(coord.key).bind(coord.scope)
+        } else {
+            query
+        };
+        query.fetch_optional(&self.pool).await
+    }
+
+    async fn increment_upload_started(&self, id: i64) -> Result<bool, sqlx::Error> {
+        // The counter always changes, so a live row counts 1 whether
+        // the server reports matched or changed rows.
+        let done = sqlx::query(
             "UPDATE uploads SET `startedPartUploadCount` = `startedPartUploadCount` + 1 WHERE id = ?",
         )
         .bind(id)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(done.rows_affected() == 1)
     }
 
     async fn increment_upload_finished(&self, id: i64, now_ms: i64) -> Result<(), sqlx::Error> {
@@ -147,6 +239,14 @@ impl Db for MysqlDb {
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    async fn claim_upload_chunk(
+        &self,
+        id: i64,
+        claim: super::ChunkClaim<'_>,
+    ) -> Result<bool, sqlx::Error> {
+        super::chunk_claims::mysql(&self.pool, id, claim).await
     }
 
     async fn delete_upload(&self, id: i64) -> Result<bool, sqlx::Error> {
@@ -184,63 +284,48 @@ impl Db for MysqlDb {
         Ok(())
     }
 
+    async fn create_download_grant(
+        &self,
+        cache_entry_id: &str,
+        expires_at_ms: i64,
+    ) -> Result<Option<String>, sqlx::Error> {
+        super::grants::mysql_create(&self.pool, cache_entry_id, expires_at_ms).await
+    }
+
+    async fn find_location_for_grant(
+        &self,
+        token: &str,
+        now_ms: i64,
+    ) -> Result<Option<StorageLocation>, sqlx::Error> {
+        super::grants::mysql_resolve(&self.pool, token, now_ms).await
+    }
+
+    async fn delete_expired_download_grants(&self, now_ms: i64) -> Result<u64, sqlx::Error> {
+        super::grants::mysql_delete_expired(&self.pool, now_ms).await
+    }
+
     async fn try_mark_merge_started(
         &self,
         location_id: &str,
         now_ms: i64,
     ) -> Result<bool, sqlx::Error> {
-        let rows = sqlx::query(
-            "UPDATE storage_locations SET `mergeStartedAt` = ? \
-             WHERE id = ? AND `mergeStartedAt` IS NULL AND `mergedAt` IS NULL",
-        )
-        .bind(now_ms)
-        .bind(location_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(rows == 1)
+        super::merge::mysql_try_mark_merge_started(&self.pool, location_id, now_ms).await
     }
 
     async fn mark_merged(&self, location_id: &str, now_ms: i64) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE storage_locations SET `mergedAt` = ? WHERE id = ?")
-            .bind(now_ms)
-            .bind(location_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        super::merge::mysql_mark_merged(&self.pool, location_id, now_ms).await
     }
 
     async fn reset_merge_flags(&self, location_id: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE storage_locations SET `mergeStartedAt` = NULL, `mergedAt` = NULL WHERE id = ?",
-        )
-        .bind(location_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        super::merge::mysql_reset_merge_flags(&self.pool, location_id).await
     }
 
     async fn get_merge_state(&self, location_id: &str) -> Result<Option<MergeState>, sqlx::Error> {
-        sqlx::query_as::<_, MergeState>(
-            "SELECT `mergeStartedAt`, `mergedAt` FROM storage_locations WHERE id = ?",
-        )
-        .bind(location_id)
-        .fetch_optional(&self.pool)
-        .await
+        super::merge::mysql_get_merge_state(&self.pool, location_id).await
     }
 
     async fn clear_stale_merge_claims(&self, cutoff_ms: i64) -> Result<u64, sqlx::Error> {
-        let rows = sqlx::query(
-            "UPDATE storage_locations SET `mergeStartedAt` = NULL \
-             WHERE `mergeStartedAt` IS NOT NULL \
-               AND `mergedAt` IS NULL \
-               AND `mergeStartedAt` < ?",
-        )
-        .bind(cutoff_ms)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(rows)
+        super::merge::mysql_clear_stale_merge_claims(&self.pool, cutoff_ms).await
     }
 
     async fn find_stale_uploads(
@@ -522,17 +607,32 @@ impl Db for MysqlDb {
         key: &str,
         q: &ScopeQuery<'_>,
     ) -> Result<Option<CacheEntry>, sqlx::Error> {
-        sqlx::query_as(
+        // The default utf8mb4 collation folds letter case (and
+        // accents). Strict matching adds byte-wise comparisons of key
+        // and scope next to the collation ones, which still let the
+        // index narrow.
+        let sql = if q.case_sensitive {
             "SELECT * FROM cache_entries \
              WHERE `key` = ? AND version = ? AND scope = ? AND `repoId` = ? \
-             ORDER BY `updatedAt` DESC LIMIT 1",
-        )
-        .bind(key)
-        .bind(q.version)
-        .bind(q.scope)
-        .bind(q.repo_id)
-        .fetch_optional(&self.pool)
-        .await
+             AND CAST(`key` AS BINARY) = CAST(? AS BINARY) \
+             AND CAST(scope AS BINARY) = CAST(? AS BINARY) \
+             ORDER BY `updatedAt` DESC LIMIT 1"
+        } else {
+            "SELECT * FROM cache_entries \
+             WHERE `key` = ? AND version = ? AND scope = ? AND `repoId` = ? \
+             ORDER BY `updatedAt` DESC LIMIT 1"
+        };
+        let query = sqlx::query_as(sql)
+            .bind(key)
+            .bind(q.version)
+            .bind(q.scope)
+            .bind(q.repo_id);
+        let query = if q.case_sensitive {
+            query.bind(key).bind(q.scope)
+        } else {
+            query
+        };
+        query.fetch_optional(&self.pool).await
     }
 
     async fn find_entry_by_prefix_key(
@@ -547,16 +647,29 @@ impl Db for MysqlDb {
         // which the LIKE engine then sees as the escape character `\`.
         // Postgres consumes one fewer escape pass, hence the asymmetry
         // with `postgres.rs:392`.
-        sqlx::query_as(
+        // Strict matching adds a byte-wise prefix comparison, as in
+        // `find_entry_by_exact_key`; both sides count bytes.
+        let sql = if q.case_sensitive {
             "SELECT * FROM cache_entries \
              WHERE `key` LIKE ? ESCAPE '\\\\' AND version = ? AND scope = ? AND `repoId` = ? \
-             ORDER BY `updatedAt` DESC LIMIT 1",
-        )
-        .bind(&pattern)
-        .bind(q.version)
-        .bind(q.scope)
-        .bind(q.repo_id)
-        .fetch_optional(&self.pool)
-        .await
+             AND LEFT(CAST(`key` AS BINARY), LENGTH(CAST(? AS BINARY))) = CAST(? AS BINARY) \
+             AND CAST(scope AS BINARY) = CAST(? AS BINARY) \
+             ORDER BY `updatedAt` DESC LIMIT 1"
+        } else {
+            "SELECT * FROM cache_entries \
+             WHERE `key` LIKE ? ESCAPE '\\\\' AND version = ? AND scope = ? AND `repoId` = ? \
+             ORDER BY `updatedAt` DESC LIMIT 1"
+        };
+        let query = sqlx::query_as(sql)
+            .bind(&pattern)
+            .bind(q.version)
+            .bind(q.scope)
+            .bind(q.repo_id);
+        let query = if q.case_sensitive {
+            query.bind(key).bind(key).bind(q.scope)
+        } else {
+            query
+        };
+        query.fetch_optional(&self.pool).await
     }
 }
