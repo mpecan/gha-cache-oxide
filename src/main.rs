@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Context;
+use axum_server::tls_rustls::RustlsConfig;
 use gha_cache_oxide::auth::{HttpJwksFetcher, JwksCache};
 use gha_cache_oxide::config::{AppConfig, DbConfig, MysqlConfig, PostgresConfig, StorageConfig};
 use gha_cache_oxide::db::id::now_ms;
@@ -28,12 +29,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Read the TLS files before touching the database or binding a
     // port: a bad certificate or key fails startup, not a handshake.
-    let tls = config
-        .tls
-        .as_ref()
-        .map(gha_cache_oxide::server::tls::load)
-        .transpose()
-        .context("loading TLS certificate and key")?;
+    let tls = load_tls(&config)?;
 
     let db = connect_db(&config.database).await?;
     db.migrate().await.context("running database migrations")?;
@@ -149,6 +145,27 @@ async fn shutdown_signal() {
         () = ctrl_c => tracing::info!("SIGINT received, shutting down"),
         () = terminate => tracing::info!("SIGTERM received, shutting down"),
     }
+}
+
+/// Loads the TLS pair, if TLS is on, and starts rereading it every
+/// `TLS_RELOAD_SECONDS` so a certificate renewed in place is served to
+/// new connections without a restart. The reload task runs until the
+/// process exits.
+fn load_tls(config: &AppConfig) -> anyhow::Result<Option<RustlsConfig>> {
+    let Some(files) = &config.tls else {
+        return Ok(None);
+    };
+    let tls =
+        gha_cache_oxide::server::tls::load(files).context("loading TLS certificate and key")?;
+    if let Some(every) = files.reload_every {
+        tracing::info!(every_secs = every.as_secs(), "TLS certificate reload on");
+        drop(gha_cache_oxide::server::tls::spawn_reloader(
+            tls.clone(),
+            files.clone(),
+            every,
+        ));
+    }
+    Ok(Some(tls))
 }
 
 /// Creates a `Db` handle for the configured driver. `SQLite`,

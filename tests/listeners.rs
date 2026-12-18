@@ -191,17 +191,27 @@ fn plain(profile: ServiceProfile) -> Options {
 /// A self-signed certificate for `127.0.0.1`, written to PEM files and
 /// loaded through `server::tls::load` as the binary does.
 fn tls_fixture(dir: &TempDir) -> (RustlsConfig, reqwest::Certificate) {
-    let ck =
-        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()]).unwrap();
-    let files = TlsFiles {
+    let files = tls_files(dir);
+    let root = write_self_signed(&files);
+    (server::tls::load(&files).unwrap(), root)
+}
+
+fn tls_files(dir: &TempDir) -> TlsFiles {
+    TlsFiles {
         cert_file: dir.path().join("cert.pem"),
         key_file: dir.path().join("key.pem"),
-    };
-    std::fs::write(&files.cert_file, ck.cert.pem()).unwrap();
+        reload_every: None,
+    }
+}
+
+/// Writes a fresh self-signed pair for `127.0.0.1` over `files` and
+/// returns its certificate, for a client to trust.
+fn write_self_signed(files: &TlsFiles) -> reqwest::Certificate {
+    let ck =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()]).unwrap();
     std::fs::write(&files.key_file, ck.signing_key.serialize_pem()).unwrap();
-    let cfg = server::tls::load(&files).unwrap();
-    let root = reqwest::Certificate::from_pem(ck.cert.pem().as_bytes()).unwrap();
-    (cfg, root)
+    std::fs::write(&files.cert_file, ck.cert.pem()).unwrap();
+    reqwest::Certificate::from_pem(ck.cert.pem().as_bytes()).unwrap()
 }
 
 const TRANSFER_PATHS: [(&str, &str); 3] = [
@@ -449,6 +459,57 @@ async fn tls_on_a_single_listener_serves_every_path() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+/// A fresh client trusting only `root` (no pooled connection from an
+/// earlier handshake) reaches `/health` on `base`.
+async fn health_trusting(base: &str, root: &reqwest::Certificate) -> bool {
+    let http = reqwest::Client::builder()
+        .tls_certs_only([root.clone()])
+        .build()
+        .unwrap();
+    http.get(format!("{base}/health"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .is_ok_and(|r| r.status() == StatusCode::OK)
+}
+
+#[tokio::test]
+async fn tls_reload_serves_a_renewed_certificate_on_both_listeners() {
+    let dir = TempDir::new().unwrap();
+    let files = tls_files(&dir);
+    let first = write_self_signed(&files);
+    let cfg = server::tls::load(&files).unwrap();
+    let reloader =
+        server::tls::spawn_reloader(cfg.clone(), files.clone(), Duration::from_millis(50));
+    let srv = serve_split(Options {
+        tls: Some((cfg, first.clone())),
+        ..plain(ServiceProfile::Eventemper)
+    })
+    .await;
+    let renewed = write_self_signed(&files);
+    for base in [srv.protocol.clone(), srv.transfer.clone()] {
+        let mut served = false;
+        for _ in 0..100 {
+            if health_trusting(&base, &renewed).await {
+                served = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(served, "{base} never served the renewed certificate");
+        assert!(
+            !health_trusting(&base, &first).await,
+            "{base} still serves the old one"
+        );
+    }
+    // A file that stops parsing keeps the renewed pair being served.
+    std::fs::write(&files.cert_file, "not a certificate").unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(health_trusting(&srv.protocol, &renewed).await);
+    reloader.abort();
+    srv.shutdown().await;
 }
 
 #[tokio::test]
