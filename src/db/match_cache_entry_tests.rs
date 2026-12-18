@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::db::Db;
-use crate::db::entities::{CacheEntryCoord, MatchRequest, MatchType};
+use crate::db::entities::{CacheEntryCoord, MatchRequest, MatchRules, MatchType};
 use crate::db::id::new_uuid;
 
 async fn test_db() -> SqliteDb {
@@ -98,6 +98,7 @@ fn req<'a>(
         version: "v1",
         scopes,
         repo_id: "42",
+        rules: MatchRules::Upstream,
     }
 }
 
@@ -318,6 +319,7 @@ async fn version_mismatch_never_matches() {
             version: "v-different",
             scopes: &["s"],
             repo_id: "42",
+            rules: MatchRules::Upstream,
         })
         .await
         .unwrap();
@@ -336,6 +338,7 @@ async fn repo_id_mismatch_never_matches() {
             version: "v1",
             scopes: &["s"],
             repo_id: "99",
+            rules: MatchRules::Upstream,
         })
         .await
         .unwrap();
@@ -454,6 +457,7 @@ async fn empty_string_scope_and_repo_id_are_matched_literally() {
             version: "v1",
             scopes: &[""],
             repo_id: "",
+            rules: MatchRules::Upstream,
         })
         .await
         .unwrap()
@@ -469,6 +473,7 @@ async fn empty_string_scope_and_repo_id_are_matched_literally() {
             version: "v1",
             scopes: &["s"],
             repo_id: "",
+            rules: MatchRules::Upstream,
         })
         .await
         .unwrap();

@@ -12,17 +12,21 @@
 
 mod cleanup;
 mod management;
+mod matching;
 mod recovery;
 mod size;
 mod uploads;
 pub use cleanup::*;
 pub use management::*;
+pub use matching::*;
 pub use recovery::*;
 pub use size::*;
 pub use uploads::*;
 
 use gha_cache_oxide::db::Db;
-use gha_cache_oxide::db::entities::{CacheEntryCoord, MatchRequest, MatchType, NewUpload};
+use gha_cache_oxide::db::entities::{
+    CacheEntryCoord, MatchRequest, MatchRules, MatchType, NewUpload,
+};
 use gha_cache_oxide::db::id::{new_upload_id, new_uuid};
 
 /// Each scenario that touches `cache_entries` uses its own `scope`
@@ -64,7 +68,11 @@ pub async fn upload_lifecycle_round_trip(db: &dyn Db) {
     assert_eq!(fetched.id, id);
     assert_eq!(fetched.folder_name, "fldr-1");
 
-    let by_coord = db.find_upload_by_coord(coord).await.unwrap().unwrap();
+    let by_coord = db
+        .find_upload_by_coord(coord, false)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(by_coord.id, id);
 
     db.increment_upload_started(id).await.unwrap();
@@ -121,11 +129,16 @@ pub async fn find_upload_by_coord_discriminates_each_field(db: &dyn Db) {
         ),
     ] {
         assert!(
-            db.find_upload_by_coord(c).await.unwrap().is_none(),
+            db.find_upload_by_coord(c, false).await.unwrap().is_none(),
             "should miss on {label}"
         );
     }
-    assert!(db.find_upload_by_coord(base).await.unwrap().is_some());
+    assert!(
+        db.find_upload_by_coord(base, false)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 /// Seeds a `storage_locations` + `cache_entries` pair and reads the
@@ -211,7 +224,7 @@ pub async fn upsert_cache_entry_insert_then_update(db: &dyn Db) {
         .await
         .unwrap();
     let first = tx
-        .upsert_cache_entry(coord, "loc-upsert-old", 1_000)
+        .upsert_cache_entry(coord, "loc-upsert-old", 1_000, false)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -223,7 +236,7 @@ pub async fn upsert_cache_entry_insert_then_update(db: &dyn Db) {
         .await
         .unwrap();
     let previous = tx
-        .upsert_cache_entry(coord, "loc-upsert-new", 2_000)
+        .upsert_cache_entry(coord, "loc-upsert-new", 2_000, false)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -276,6 +289,7 @@ const fn match_req<'a>(
         version: "v1",
         scopes,
         repo_id: "r",
+        rules: MatchRules::Upstream,
     }
 }
 
@@ -394,7 +408,7 @@ pub async fn finalize_transaction_rollback_is_atomic(db: &dyn Db) {
         .await
         .unwrap();
     let _ = tx
-        .upsert_cache_entry(coord, "loc-rollback", 1_000)
+        .upsert_cache_entry(coord, "loc-rollback", 1_000, false)
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -407,6 +421,7 @@ pub async fn finalize_transaction_rollback_is_atomic(db: &dyn Db) {
             version: coord.version,
             scopes: &[coord.scope],
             repo_id: coord.repo_id,
+            rules: MatchRules::Upstream,
         })
         .await
         .unwrap();
@@ -448,7 +463,7 @@ pub async fn finalize_transaction_full_commit_shape(db: &dyn Db) {
         .await
         .unwrap();
     setup
-        .upsert_cache_entry(coord, "loc-old-full", 500)
+        .upsert_cache_entry(coord, "loc-old-full", 500, false)
         .await
         .unwrap();
     setup.commit().await.unwrap();
@@ -460,7 +475,7 @@ pub async fn finalize_transaction_full_commit_shape(db: &dyn Db) {
         .await
         .unwrap();
     let previous = tx
-        .upsert_cache_entry(coord, "loc-new-full", 1_000)
+        .upsert_cache_entry(coord, "loc-new-full", 1_000, false)
         .await
         .unwrap()
         .expect("existing coord → previous location returned");
@@ -481,6 +496,7 @@ pub async fn finalize_transaction_full_commit_shape(db: &dyn Db) {
             version: coord.version,
             scopes: &[coord.scope],
             repo_id: coord.repo_id,
+            rules: MatchRules::Upstream,
         })
         .await
         .unwrap()

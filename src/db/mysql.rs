@@ -58,6 +58,26 @@ impl MysqlDb {
     }
 }
 
+/// SQL suffix that makes a coordinate match keep letter case: the
+/// default utf8mb4 collation folds case (and accents) in `key = ?` and
+/// `scope = ?`, so strict matching ([`MatchRules::Strict`]) adds
+/// byte-wise comparisons next to the collation ones, which still let
+/// the indexes narrow. Takes the table alias prefix (`""` or `"ce."`);
+/// the caller binds `key` then `scope` once more.
+///
+/// [`MatchRules::Strict`]: super::entities::MatchRules::Strict
+macro_rules! bytewise_key_scope {
+    ($alias:literal) => {
+        concat!(
+            " AND CAST(",
+            $alias,
+            "`key` AS BINARY) = CAST(? AS BINARY) AND CAST(",
+            $alias,
+            "scope AS BINARY) = CAST(? AS BINARY)",
+        )
+    };
+}
+
 #[path = "mysql_tx.rs"]
 mod tx;
 pub use tx::MysqlTx;
@@ -104,16 +124,29 @@ impl Db for MysqlDb {
     async fn find_upload_by_coord(
         &self,
         coord: CacheEntryCoord<'_>,
+        case_sensitive: bool,
     ) -> Result<Option<Upload>, sqlx::Error> {
-        sqlx::query_as(
-            "SELECT * FROM uploads WHERE `key` = ? AND version = ? AND scope = ? AND `repoId` = ?",
-        )
-        .bind(coord.key)
-        .bind(coord.version)
-        .bind(coord.scope)
-        .bind(coord.repo_id)
-        .fetch_optional(&self.pool)
-        .await
+        macro_rules! select_upload {
+            () => {
+                "SELECT * FROM uploads WHERE `key` = ? AND version = ? AND scope = ? AND `repoId` = ?"
+            };
+        }
+        let sql = if case_sensitive {
+            concat!(select_upload!(), bytewise_key_scope!(""))
+        } else {
+            select_upload!()
+        };
+        let query = sqlx::query_as(sql)
+            .bind(coord.key)
+            .bind(coord.version)
+            .bind(coord.scope)
+            .bind(coord.repo_id);
+        let query = if case_sensitive {
+            query.bind(coord.key).bind(coord.scope)
+        } else {
+            query
+        };
+        query.fetch_optional(&self.pool).await
     }
 
     async fn increment_upload_started(&self, id: i64) -> Result<(), sqlx::Error> {
@@ -522,17 +555,32 @@ impl Db for MysqlDb {
         key: &str,
         q: &ScopeQuery<'_>,
     ) -> Result<Option<CacheEntry>, sqlx::Error> {
-        sqlx::query_as(
+        // The default utf8mb4 collation folds letter case (and
+        // accents). Strict matching adds byte-wise comparisons of key
+        // and scope next to the collation ones, which still let the
+        // index narrow.
+        let sql = if q.case_sensitive {
             "SELECT * FROM cache_entries \
              WHERE `key` = ? AND version = ? AND scope = ? AND `repoId` = ? \
-             ORDER BY `updatedAt` DESC LIMIT 1",
-        )
-        .bind(key)
-        .bind(q.version)
-        .bind(q.scope)
-        .bind(q.repo_id)
-        .fetch_optional(&self.pool)
-        .await
+             AND CAST(`key` AS BINARY) = CAST(? AS BINARY) \
+             AND CAST(scope AS BINARY) = CAST(? AS BINARY) \
+             ORDER BY `updatedAt` DESC LIMIT 1"
+        } else {
+            "SELECT * FROM cache_entries \
+             WHERE `key` = ? AND version = ? AND scope = ? AND `repoId` = ? \
+             ORDER BY `updatedAt` DESC LIMIT 1"
+        };
+        let query = sqlx::query_as(sql)
+            .bind(key)
+            .bind(q.version)
+            .bind(q.scope)
+            .bind(q.repo_id);
+        let query = if q.case_sensitive {
+            query.bind(key).bind(q.scope)
+        } else {
+            query
+        };
+        query.fetch_optional(&self.pool).await
     }
 
     async fn find_entry_by_prefix_key(
@@ -547,16 +595,29 @@ impl Db for MysqlDb {
         // which the LIKE engine then sees as the escape character `\`.
         // Postgres consumes one fewer escape pass, hence the asymmetry
         // with `postgres.rs:392`.
-        sqlx::query_as(
+        // Strict matching adds a byte-wise prefix comparison, as in
+        // `find_entry_by_exact_key`; both sides count bytes.
+        let sql = if q.case_sensitive {
             "SELECT * FROM cache_entries \
              WHERE `key` LIKE ? ESCAPE '\\\\' AND version = ? AND scope = ? AND `repoId` = ? \
-             ORDER BY `updatedAt` DESC LIMIT 1",
-        )
-        .bind(&pattern)
-        .bind(q.version)
-        .bind(q.scope)
-        .bind(q.repo_id)
-        .fetch_optional(&self.pool)
-        .await
+             AND LEFT(CAST(`key` AS BINARY), LENGTH(CAST(? AS BINARY))) = CAST(? AS BINARY) \
+             AND CAST(scope AS BINARY) = CAST(? AS BINARY) \
+             ORDER BY `updatedAt` DESC LIMIT 1"
+        } else {
+            "SELECT * FROM cache_entries \
+             WHERE `key` LIKE ? ESCAPE '\\\\' AND version = ? AND scope = ? AND `repoId` = ? \
+             ORDER BY `updatedAt` DESC LIMIT 1"
+        };
+        let query = sqlx::query_as(sql)
+            .bind(&pattern)
+            .bind(q.version)
+            .bind(q.scope)
+            .bind(q.repo_id);
+        let query = if q.case_sensitive {
+            query.bind(key).bind(key).bind(q.scope)
+        } else {
+            query
+        };
+        query.fetch_optional(&self.pool).await
     }
 }

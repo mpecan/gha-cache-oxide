@@ -48,6 +48,14 @@ pub trait DbTx: Send {
     /// - If no row exists, a new `cache_entries` row is inserted
     ///   pointing at `new_location_id`, and `None` is returned.
     ///
+    /// With `case_sensitive` (the [`MatchRules::Strict`] rules) the
+    /// existing row must carry `key` and `scope` byte for byte, even on
+    /// a driver whose default comparison folds letter case (`MySQL`),
+    /// so a save never replaces an entry whose key or scope differs
+    /// only in case.
+    ///
+    /// [`MatchRules::Strict`]: crate::db::entities::MatchRules::Strict
+    ///
     /// # Errors
     /// Returns `sqlx::Error` on any SQL failure.
     async fn upsert_cache_entry(
@@ -55,6 +63,7 @@ pub trait DbTx: Send {
         coord: CacheEntryCoord<'_>,
         new_location_id: &str,
         now_ms: i64,
+        case_sensitive: bool,
     ) -> Result<Option<PreviousLocation>, sqlx::Error>;
 
     /// Deletes a `storage_locations` row by id inside this transaction.

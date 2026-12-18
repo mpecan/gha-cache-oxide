@@ -49,6 +49,13 @@ pub(crate) enum CompleteUploadError {
 pub(crate) struct CompleteUploadParams<'a> {
     pub coord: CacheEntryCoord<'a>,
     pub now_ms: i64,
+    /// Match the reservation and the entry it replaces with `key` and
+    /// `scope` byte for byte ([`MatchRules::Strict`]), so a save never
+    /// takes over an upload or entry whose key or scope differs only in
+    /// letter case on a case-folding driver.
+    ///
+    /// [`MatchRules::Strict`]: crate::db::entities::MatchRules::Strict
+    pub case_sensitive: bool,
 }
 
 /// Validates a finished upload and commits it as a cache entry.
@@ -79,7 +86,7 @@ pub(crate) async fn complete_upload(
     params: CompleteUploadParams<'_>,
 ) -> Result<Upload, CompleteUploadError> {
     let upload = db
-        .find_upload_by_coord(params.coord)
+        .find_upload_by_coord(params.coord, params.case_sensitive)
         .await?
         .ok_or(CompleteUploadError::UploadNotFound)?;
 
@@ -89,9 +96,12 @@ pub(crate) async fn complete_upload(
     let outcome = commit_upload_tx(
         db,
         &upload,
-        params.coord,
-        upload.finished_part_upload_count,
-        params.now_ms,
+        CommitSpec {
+            coord: params.coord,
+            part_count: upload.finished_part_upload_count,
+            now_ms: params.now_ms,
+            case_sensitive: params.case_sensitive,
+        },
     )
     .await?;
     let CommitTxOutcome::Committed { previous, .. } = outcome else {
@@ -172,6 +182,16 @@ enum CommitTxOutcome {
     UploadGone,
 }
 
+/// What [`commit_upload_tx`] commits: the entry's coordinates, the
+/// part count of the new location, the commit time, and whether the
+/// entry it replaces must match `key` and `scope` byte for byte.
+pub(crate) struct CommitSpec<'a> {
+    pub coord: CacheEntryCoord<'a>,
+    pub part_count: i64,
+    pub now_ms: i64,
+    pub case_sensitive: bool,
+}
+
 /// Performs the commit transaction.
 ///
 /// Deleting the `uploads` row comes first and doubles as the claim: of
@@ -180,9 +200,7 @@ enum CommitTxOutcome {
 async fn commit_upload_tx(
     db: &dyn Db,
     upload: &Upload,
-    coord: CacheEntryCoord<'_>,
-    part_count: i64,
-    now_ms: i64,
+    spec: CommitSpec<'_>,
 ) -> Result<CommitTxOutcome, sqlx::Error> {
     let mut tx = db.begin().await?;
     if !tx.delete_upload(upload.id).await? {
@@ -190,11 +208,16 @@ async fn commit_upload_tx(
         return Ok(CommitTxOutcome::UploadGone);
     }
     let new_location_id = new_uuid();
-    tx.insert_storage_location(&new_location_id, &upload.folder_name, part_count)
+    tx.insert_storage_location(&new_location_id, &upload.folder_name, spec.part_count)
         .await?;
 
     let previous = tx
-        .upsert_cache_entry(coord, &new_location_id, now_ms)
+        .upsert_cache_entry(
+            spec.coord,
+            &new_location_id,
+            spec.now_ms,
+            spec.case_sensitive,
+        )
         .await?;
 
     if let Some(prev) = &previous {

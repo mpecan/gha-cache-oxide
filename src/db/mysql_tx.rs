@@ -46,19 +46,33 @@ impl DbTx for MysqlTx<'_> {
         coord: CacheEntryCoord<'_>,
         new_location_id: &str,
         now_ms: i64,
+        case_sensitive: bool,
     ) -> Result<Option<PreviousLocation>, sqlx::Error> {
-        let existing: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT ce.id, ce.`locationId`, sl.`folderName` \
-             FROM cache_entries ce \
-             INNER JOIN storage_locations sl ON sl.id = ce.`locationId` \
-             WHERE ce.`key` = ? AND ce.version = ? AND ce.scope = ? AND ce.`repoId` = ?",
-        )
-        .bind(coord.key)
-        .bind(coord.version)
-        .bind(coord.scope)
-        .bind(coord.repo_id)
-        .fetch_optional(&mut *self.tx)
-        .await?;
+        macro_rules! select_existing {
+            () => {
+                "SELECT ce.id, ce.`locationId`, sl.`folderName` \
+                 FROM cache_entries ce \
+                 INNER JOIN storage_locations sl ON sl.id = ce.`locationId` \
+                 WHERE ce.`key` = ? AND ce.version = ? AND ce.scope = ? AND ce.`repoId` = ?"
+            };
+        }
+        let sql = if case_sensitive {
+            concat!(select_existing!(), bytewise_key_scope!("ce."))
+        } else {
+            select_existing!()
+        };
+        let query = sqlx::query_as(sql)
+            .bind(coord.key)
+            .bind(coord.version)
+            .bind(coord.scope)
+            .bind(coord.repo_id);
+        let query = if case_sensitive {
+            query.bind(coord.key).bind(coord.scope)
+        } else {
+            query
+        };
+        let existing: Option<(String, String, String)> =
+            query.fetch_optional(&mut *self.tx).await?;
 
         if let Some((entry_id, old_location_id, old_folder_name)) = existing {
             sqlx::query("UPDATE cache_entries SET `updatedAt` = ?, `locationId` = ? WHERE id = ?")

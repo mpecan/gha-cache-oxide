@@ -98,6 +98,8 @@ impl Db for PostgresDb {
     async fn find_upload_by_coord(
         &self,
         coord: CacheEntryCoord<'_>,
+        // `=` already compares byte for byte here.
+        _case_sensitive: bool,
     ) -> Result<Option<Upload>, sqlx::Error> {
         sqlx::query_as(
             "SELECT * FROM uploads WHERE key = $1 AND version = $2 AND scope = $3 AND \"repoId\" = $4",

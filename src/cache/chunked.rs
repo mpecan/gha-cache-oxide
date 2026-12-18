@@ -18,7 +18,7 @@
 
 use futures::{StreamExt, TryStreamExt};
 
-use super::{CommitTxOutcome, commit_upload_tx, delete_superseded_folder};
+use super::{CommitSpec, CommitTxOutcome, commit_upload_tx, delete_superseded_folder};
 use crate::db::Db;
 use crate::db::entities::{CacheEntryCoord, Upload};
 use crate::storage::{ObjectInfo, StorageAdapter, StorageError};
@@ -183,7 +183,15 @@ pub async fn complete_chunked_upload(
         scope: &upload.scope,
         repo_id: &upload.repo_id,
     };
-    let outcome = commit_upload_tx(db, upload, coord, part_count, now_ms).await?;
+    // The Forgejo dialect serves the `github` profile, whose matching
+    // keeps each driver's own comparison.
+    let spec = CommitSpec {
+        coord,
+        part_count,
+        now_ms,
+        case_sensitive: false,
+    };
+    let outcome = commit_upload_tx(db, upload, spec).await?;
     let CommitTxOutcome::Committed {
         location_id,
         previous,

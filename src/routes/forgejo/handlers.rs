@@ -16,7 +16,9 @@ use super::support::{counted, internal, isolation_mismatch, not_reserved, parse_
 use super::{BASE_PATH, json_empty, json_error};
 use crate::cache::chunked::{ChunkedCommitError, chunk_object_name, complete_chunked_upload};
 use crate::cache::{MAX_STORAGE_PROBES, probe_storage_for_entry, purge_broken_entry};
-use crate::db::entities::{CacheEntry, CacheEntryCoord, MatchRequest, NewUpload, Upload};
+use crate::db::entities::{
+    CacheEntry, CacheEntryCoord, MatchRequest, MatchRules, NewUpload, Upload,
+};
 use crate::db::id::{new_upload_id, new_uuid, now_ms};
 use crate::merge;
 use crate::routes::blob;
@@ -75,6 +77,7 @@ pub(super) async fn find(
             version: &q.version,
             scopes: &[scope],
             repo_id: &run.repo_id,
+            rules: MatchRules::Upstream,
         };
         match match_with_healthy_storage(&state, req).await {
             Ok(Some(entry)) => return hit(&state, &run, &entry, &requested, primary),

@@ -9,6 +9,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::db::entities::{CacheEntry, CacheEntryFilter, MatchRequest, MatchType};
 use crate::routes::errors::{ErrorBody, bad_request, internal_error, not_found};
+use crate::routes::twirp::match_rules;
 use crate::state::AppState;
 
 use super::pagination::{Page, PageQuery};
@@ -263,6 +264,7 @@ pub(super) async fn match_endpoint(
         version: &params.version,
         scopes: &scope_slice,
         repo_id: &params.repo_id,
+        rules: match_rules(state.config.service_profile),
     };
 
     match state.db.match_cache_entry(req).await {

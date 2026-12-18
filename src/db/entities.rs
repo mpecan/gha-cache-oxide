@@ -174,6 +174,34 @@ pub struct MatchRequest<'a> {
     pub version: &'a str,
     pub scopes: &'a [&'a str],
     pub repo_id: &'a str,
+    pub rules: MatchRules,
+}
+
+/// Which matching rules [`Db::match_cache_entry`](super::Db::match_cache_entry)
+/// applies. The walk order (per scope: primary exact, primary prefix,
+/// then each restore key exact and prefix; newest entry wins a try) is
+/// the same under both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MatchRules {
+    /// Upstream `lib/storage.ts#matchCacheEntry`: a lookup without
+    /// restore keys stops after the first scope, and keys compare under
+    /// the driver's own collation (`SQLite`'s `LIKE` and `MySQL`'s
+    /// default collation ignore letter case). The `github` profile.
+    #[default]
+    Upstream,
+    /// The Eventemper spec's `KeyMatching`: every scope is searched,
+    /// a lookup without restore keys included, and keys compare as
+    /// written, letter case kept, on every driver. The `eventemper`
+    /// profile.
+    Strict,
+}
+
+impl MatchRules {
+    /// Whether key comparisons must keep letter case on drivers whose
+    /// default comparison folds it.
+    pub const fn case_sensitive(self) -> bool {
+        matches!(self, Self::Strict)
+    }
 }
 
 /// Filter passed to

@@ -61,7 +61,7 @@ impl JwksFetcher for StaticFetcher {
 }
 
 /// A cache token as the forge mints it, with the given `ac` scopes.
-fn cache_token(scopes: &Value) -> String {
+pub fn cache_token(scopes: &Value) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -173,9 +173,13 @@ impl Server {
     }
 
     pub async fn put(&self, path: &str) -> reqwest::Response {
+        self.put_body(path, "chunk").await
+    }
+
+    pub async fn put_body(&self, path: &str, body: &str) -> reqwest::Response {
         self.http
             .put(format!("{}{path}", self.base))
-            .body("chunk")
+            .body(body.to_owned())
             .send()
             .await
             .unwrap()

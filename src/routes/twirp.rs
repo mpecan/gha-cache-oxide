@@ -57,7 +57,7 @@ use crate::cache::{
     probe_storage_for_entry, purge_broken_entry,
 };
 use crate::config::ServiceProfile;
-use crate::db::entities::{CacheEntry, CacheEntryCoord, MatchRequest, NewUpload};
+use crate::db::entities::{CacheEntry, CacheEntryCoord, MatchRequest, MatchRules, NewUpload};
 use crate::db::id::{new_upload_id, now_ms};
 use crate::routes::errors::{Refusal, Surface, internal_error, refuse};
 use crate::routes::proxy::twirp_fallbacks;
@@ -133,7 +133,7 @@ async fn create_cache_entry(
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let Some(write_scope) = find_write_scope(&scope) else {
+    let Some(write_scope) = find_write_scope(profile, &scope) else {
         return refuse_twirp(
             profile,
             Refusal::ScopeReadOnly,
@@ -148,7 +148,8 @@ async fn create_cache_entry(
         repo_id: &scope.repo_id,
     };
 
-    match state.db.find_upload_by_coord(coord).await {
+    let case_sensitive = match_rules(profile).case_sensitive();
+    match state.db.find_upload_by_coord(coord, case_sensitive).await {
         Ok(Some(_)) => return Json(OkFalse { ok: false }).into_response(),
         Ok(None) => {}
         Err(e) => return internal_error(&e.to_string()),
@@ -189,7 +190,7 @@ async fn finalize_cache_entry_upload(
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let Some(write_scope) = find_write_scope(&scope) else {
+    let Some(write_scope) = find_write_scope(profile, &scope) else {
         return refuse_twirp(
             profile,
             Refusal::ScopeReadOnly,
@@ -210,6 +211,7 @@ async fn finalize_cache_entry_upload(
         CompleteUploadParams {
             coord,
             now_ms: now_ms(),
+            case_sensitive: match_rules(profile).case_sensitive(),
         },
     )
     .await
@@ -243,8 +245,8 @@ async fn get_cache_entry_download_url(
         Err(resp) => return resp,
     };
 
-    let scopes_sorted = scopes_by_permission_desc(&scope.scopes);
-    let scope_slice: Vec<&str> = scopes_sorted.iter().map(String::as_str).collect();
+    let lookup_scopes = lookup_scopes(profile, &scope.scopes);
+    let scope_slice: Vec<&str> = lookup_scopes.iter().map(String::as_str).collect();
     let restore_owned = body.restore_keys.clone().unwrap_or_default();
     let restore_slice: Vec<&str> = restore_owned.iter().map(String::as_str).collect();
 
@@ -254,6 +256,7 @@ async fn get_cache_entry_download_url(
         version: &body.version,
         scopes: &scope_slice,
         repo_id: &scope.repo_id,
+        rules: match_rules(profile),
     };
 
     purge_and_retry_loop(&state, req).await
@@ -376,15 +379,41 @@ async fn resolve_download_url(state: &AppState, entry: &CacheEntry) -> Result<St
 
 // -- Helpers -------------------------------------------------------------
 
-/// First scope with write permission (`Permission >= 2`), mirroring
-/// upstream's `scopes.find(s => s.Permission >= 2)`. No sorting — the
-/// order matches whatever the token carries.
-fn find_write_scope(scope: &CacheScope) -> Option<&str> {
-    scope
-        .scopes
-        .iter()
-        .find(|s| s.permission >= 2)
-        .map(|s| s.scope.as_str())
+/// The scope a save writes to. No sorting — the order matches
+/// whatever the token carries.
+///
+/// - `github`: first scope with `Permission >= 2`, mirroring upstream's
+///   `scopes.find(s => s.Permission >= 2)`.
+/// - `eventemper`: the scope with `Permission == 3` (spec `Scopes`: "a
+///   save writes in the one scope with permission 3"). The forge mints
+///   at most one; should a token carry several, the first is used.
+fn find_write_scope(profile: ServiceProfile, scope: &CacheScope) -> Option<&str> {
+    let writable = |s: &&ScopeEntry| match profile {
+        ServiceProfile::Github => s.permission >= 2,
+        ServiceProfile::Eventemper => s.permission == 3,
+    };
+    scope.scopes.iter().find(writable).map(|s| s.scope.as_str())
+}
+
+/// The scopes a lookup searches, in order.
+///
+/// - `github`: by permission, highest first (upstream's sort).
+/// - `eventemper`: as the token's `ac` lists them, unsorted (spec
+///   `Scopes`: "a lookup searches the scopes in that order").
+fn lookup_scopes(profile: ServiceProfile, scopes: &[ScopeEntry]) -> Vec<String> {
+    match profile {
+        ServiceProfile::Github => scopes_by_permission_desc(scopes),
+        ServiceProfile::Eventemper => scopes.iter().map(|s| s.scope.clone()).collect(),
+    }
+}
+
+/// The key-matching rules for a profile: upstream's for `github`, the
+/// spec's `KeyMatching` for `eventemper`.
+pub(crate) const fn match_rules(profile: ServiceProfile) -> MatchRules {
+    match profile {
+        ServiceProfile::Github => MatchRules::Upstream,
+        ServiceProfile::Eventemper => MatchRules::Strict,
+    }
 }
 
 /// Stable sort of scopes by `permission` descending, mirroring
@@ -426,74 +455,5 @@ fn refuse_twirp(profile: ServiceProfile, refusal: Refusal, message: &str) -> Res
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn find_write_scope_picks_first_with_permission_gte_2() {
-        let scope = CacheScope {
-            repo_id: "1".into(),
-            task_id: None,
-            scopes: vec![
-                ScopeEntry {
-                    scope: "read".into(),
-                    permission: 1,
-                },
-                ScopeEntry {
-                    scope: "write-a".into(),
-                    permission: 2,
-                },
-                ScopeEntry {
-                    scope: "write-b".into(),
-                    permission: 3,
-                },
-            ],
-        };
-        assert_eq!(find_write_scope(&scope), Some("write-a"));
-    }
-
-    #[test]
-    fn find_write_scope_returns_none_when_all_read_only() {
-        let scope = CacheScope {
-            repo_id: "1".into(),
-            task_id: None,
-            scopes: vec![ScopeEntry {
-                scope: "r".into(),
-                permission: 0,
-            }],
-        };
-        assert!(find_write_scope(&scope).is_none());
-    }
-
-    #[test]
-    fn scopes_by_permission_desc_is_stable() {
-        let scopes = vec![
-            ScopeEntry {
-                scope: "low".into(),
-                permission: 0,
-            },
-            ScopeEntry {
-                scope: "high-1".into(),
-                permission: 3,
-            },
-            ScopeEntry {
-                scope: "mid".into(),
-                permission: 1,
-            },
-            ScopeEntry {
-                scope: "high-2".into(),
-                permission: 3,
-            },
-        ];
-        let out = scopes_by_permission_desc(&scopes);
-        assert_eq!(out, vec!["high-1", "high-2", "mid", "low"]);
-    }
-
-    #[test]
-    fn trim_slash_strips_trailing_slash_only() {
-        assert_eq!(trim_slash("http://x:1/"), "http://x:1");
-        assert_eq!(trim_slash("http://x:1"), "http://x:1");
-        assert_eq!(trim_slash("http://x:1/path"), "http://x:1/path");
-    }
-}
+#[path = "twirp_tests.rs"]
+mod tests;

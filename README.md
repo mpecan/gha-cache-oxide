@@ -75,6 +75,20 @@ routes collide with this profile's), and an `API_BASE_URL` or
 fetch refuses a redirect from `https` to a non-`https` URL. The catch-all proxy to `DEFAULT_ACTIONS_RESULTS_URL` is off:
 unmatched paths answer `404` with `access.not_found`.
 
+Scopes and key matching in the `eventemper` profile follow the token's
+`ac` claim as the forge mints it. A save writes only in the one scope
+with `Permission` 3 (the `github` profile takes the first with 2 or
+more); a token without one is refused `403`
+`actions.cache_scope_read_only`, so a pull request run writes its own
+scope and never the default branch's. A lookup searches the scopes in
+`ac` order, not sorted by permission, and every scope even when the
+call has no restore keys (upstream, and the `github` profile, stop
+after the first scope then). Within each scope it tries the primary
+key exactly, then as a prefix, then each restore key exactly and as a
+prefix; the newest entry wins a try. Keys compare as written, letter
+case kept, on every database driver. Saving again under a key and
+version the scope holds replaces the entry.
+
 Stable refusal codes of the `eventemper` profile:
 
 | Code | Status | Twirp `code` | When |
@@ -84,7 +98,7 @@ Stable refusal codes of the `eventemper` profile:
 | `request.malformed` | 400 | `malformed` | a body, query or block id the call cannot read |
 | `actions.cache_upload_incomplete` | 400 | `invalid_argument` | finalize of an upload whose blocks are missing |
 | `actions.cache_upload_in_progress` | 409 | `already_exists` | first-version reservation while that key is uploading |
-| `actions.cache_scope_read_only` | 403 | `permission_denied` | a save by a token with no write scope |
+| `actions.cache_scope_read_only` | 403 | `permission_denied` | a save by a token with no scope of permission 3 |
 
 A wrong HTTP method on a served path, or an unknown twirp method,
 answers `404` with `access.not_found` too (twirp body under `/twirp`),

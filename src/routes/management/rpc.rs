@@ -41,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::db::entities::{CacheEntryFilter, MatchRequest};
+use crate::routes::twirp::match_rules;
 use crate::state::AppState;
 
 use super::pagination::PageQuery;
@@ -231,6 +232,7 @@ async fn cache_entries_match(
         version: &input.version,
         scopes: &scope_slice,
         repo_id: &input.repo_id,
+        rules: match_rules(state.config.service_profile),
     };
     match state.db.match_cache_entry(request).await {
         Ok(Some(matched)) => ok(MatchOutput {

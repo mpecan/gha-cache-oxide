@@ -46,6 +46,8 @@ impl DbTx for PostgresTx<'_> {
         coord: CacheEntryCoord<'_>,
         new_location_id: &str,
         now_ms: i64,
+        // `=` already compares byte for byte here.
+        _case_sensitive: bool,
     ) -> Result<Option<PreviousLocation>, sqlx::Error> {
         let existing: Option<(String, String, String)> = sqlx::query_as(
             "SELECT ce.id, ce.\"locationId\", sl.\"folderName\" \

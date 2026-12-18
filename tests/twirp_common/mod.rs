@@ -361,7 +361,7 @@ pub async fn seed_cache_entry_with_location_no_storage(
         repo_id: "42",
     };
     let _ = tx
-        .upsert_cache_entry(coord, &location_id, updated_at)
+        .upsert_cache_entry(coord, &location_id, updated_at, false)
         .await
         .unwrap();
     tx.commit().await.unwrap();

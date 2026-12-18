@@ -107,6 +107,7 @@ async fn happy_path_commits_entry_and_removes_upload() {
         CompleteUploadParams {
             coord: coord(),
             now_ms: 1_000,
+            case_sensitive: false,
         },
     )
     .await
@@ -128,6 +129,7 @@ async fn missing_upload_returns_not_found_without_mutating_state() {
         CompleteUploadParams {
             coord: coord(),
             now_ms: 0,
+            case_sensitive: false,
         },
     )
     .await
@@ -149,6 +151,7 @@ async fn no_parts_uploaded_deletes_row_and_returns_error() {
         CompleteUploadParams {
             coord: coord(),
             now_ms: 0,
+            case_sensitive: false,
         },
     )
     .await
@@ -170,6 +173,7 @@ async fn started_finished_mismatch_deletes_row_and_returns_error() {
         CompleteUploadParams {
             coord: coord(),
             now_ms: 0,
+            case_sensitive: false,
         },
     )
     .await
@@ -198,6 +202,7 @@ async fn disk_count_mismatch_deletes_row_and_returns_error() {
         CompleteUploadParams {
             coord: coord(),
             now_ms: 0,
+            case_sensitive: false,
         },
     )
     .await
@@ -224,7 +229,7 @@ async fn overwriting_existing_entry_deletes_previous_location_row() {
         .await
         .unwrap();
     let _ = tx
-        .upsert_cache_entry(coord(), "old-loc", 500)
+        .upsert_cache_entry(coord(), "old-loc", 500, false)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -244,6 +249,7 @@ async fn overwriting_existing_entry_deletes_previous_location_row() {
         CompleteUploadParams {
             coord: coord(),
             now_ms: 1_000,
+            case_sensitive: false,
         },
     )
     .await
@@ -275,7 +281,7 @@ async fn overwriting_existing_entry_deletes_previous_folder_from_storage() {
         .await
         .unwrap();
     let _ = tx
-        .upsert_cache_entry(coord(), "old-loc", 500)
+        .upsert_cache_entry(coord(), "old-loc", 500, false)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -298,6 +304,7 @@ async fn overwriting_existing_entry_deletes_previous_folder_from_storage() {
         CompleteUploadParams {
             coord: coord(),
             now_ms: 1_000,
+            case_sensitive: false,
         },
     )
     .await
@@ -321,6 +328,7 @@ async fn concurrent_finalize_commits_once_and_keeps_blobs() {
     let params = || CompleteUploadParams {
         coord: coord(),
         now_ms: 1_000,
+        case_sensitive: false,
     };
 
     let (a, b) = tokio::join!(

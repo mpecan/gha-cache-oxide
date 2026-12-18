@@ -32,8 +32,8 @@ mod tx;
 use async_trait::async_trait;
 
 use crate::db::entities::{
-    CacheEntry, CacheEntryCoord, CacheEntryFilter, MatchRequest, MatchType, MatchedEntry,
-    MergeState, NewUpload, RepoUsage, StorageLocation, Upload,
+    CacheEntry, CacheEntryCoord, CacheEntryFilter, MatchRequest, MatchRules, MatchType,
+    MatchedEntry, MergeState, NewUpload, RepoUsage, StorageLocation, Upload,
 };
 
 pub use mysql::MysqlDb;
@@ -59,6 +59,9 @@ pub struct ScopeQuery<'a> {
     pub version: &'a str,
     pub scope: &'a str,
     pub repo_id: &'a str,
+    /// Compare keys byte for byte, letter case kept, even on a driver
+    /// whose default comparison folds case ([`MatchRules::Strict`]).
+    pub case_sensitive: bool,
 }
 
 /// Database handle — the only interface the request path sees.
@@ -109,11 +112,17 @@ pub trait Db: Send + Sync {
 
     /// Reads a row from `uploads` matching the given coordinates.
     ///
+    /// With `case_sensitive` (the [`MatchRules::Strict`] rules), `key`
+    /// and `scope` compare byte for byte even on a driver whose default
+    /// comparison folds letter case (`MySQL`); without it each driver
+    /// compares as it always has.
+    ///
     /// # Errors
     /// Returns `sqlx::Error` on query failure.
     async fn find_upload_by_coord(
         &self,
         coord: CacheEntryCoord<'_>,
+        case_sensitive: bool,
     ) -> Result<Option<Upload>, sqlx::Error>;
 
     /// Increments `startedPartUploadCount` for the given upload by one.
@@ -498,14 +507,17 @@ pub trait Db: Send + Sync {
         q: &ScopeQuery<'_>,
     ) -> Result<Option<CacheEntry>, sqlx::Error>;
 
-    /// Looks up a cache entry matching `req` — exact primary, then
-    /// prefix primary, then (per scope, if `restore_keys` is
-    /// non-empty) each restore key's exact and prefix variants.
-    /// Returns the first hit together with a `MatchType`.
+    /// Looks up a cache entry matching `req` — per scope, in the order
+    /// given: exact primary, then prefix primary, then each restore
+    /// key's exact and prefix variants. Returns the first hit together
+    /// with a `MatchType`.
     ///
-    /// Line-matches upstream `lib/storage.ts#matchCacheEntry`. The walk
-    /// is dialect-agnostic; only the two lookup queries differ per
-    /// driver.
+    /// Under [`MatchRules::Upstream`] this line-matches upstream
+    /// `lib/storage.ts#matchCacheEntry`, including its early return:
+    /// with empty `restore_keys` only the first scope is searched.
+    /// Under [`MatchRules::Strict`] every scope is searched and keys
+    /// keep letter case. The walk is dialect-agnostic; only the two
+    /// lookup queries differ per driver.
     ///
     /// # Errors
     /// Returns `sqlx::Error` on any query failure.
@@ -518,6 +530,7 @@ pub trait Db: Send + Sync {
                 version: req.version,
                 scope,
                 repo_id: req.repo_id,
+                case_sensitive: req.rules.case_sensitive(),
             };
 
             if let Some(entry) = self.find_entry_by_exact_key(req.primary_key, &q).await? {
@@ -532,7 +545,9 @@ pub trait Db: Send + Sync {
                     match_type: MatchType::PrefixedPrimary,
                 }));
             }
-            if req.restore_keys.is_empty() {
+            // Upstream stops after the first scope when there are no
+            // restore keys; the spec's KeyMatching searches them all.
+            if req.restore_keys.is_empty() && req.rules == MatchRules::Upstream {
                 return Ok(None);
             }
             for rk in req.restore_keys {

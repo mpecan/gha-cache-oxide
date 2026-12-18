@@ -108,6 +108,8 @@ impl Db for SqliteDb {
     async fn find_upload_by_coord(
         &self,
         coord: CacheEntryCoord<'_>,
+        // `=` already compares byte for byte here.
+        _case_sensitive: bool,
     ) -> Result<Option<Upload>, sqlx::Error> {
         sqlx::query_as(
             "SELECT * FROM uploads WHERE key = ? AND version = ? AND scope = ? AND repoId = ?",
@@ -546,17 +548,30 @@ impl Db for SqliteDb {
         q: &ScopeQuery<'_>,
     ) -> Result<Option<CacheEntry>, sqlx::Error> {
         let pattern = format!("{}%", escape_like_pattern(key));
-        sqlx::query_as(
+        // SQLite's `LIKE` folds ASCII case. Strict matching keeps the
+        // `LIKE` (a superset) and adds a case-kept prefix comparison;
+        // `substr` and `length` both count characters on TEXT.
+        let sql = if q.case_sensitive {
             "SELECT * FROM cache_entries \
-             WHERE key LIKE ? ESCAPE '\\' AND version = ? AND scope = ? AND repoId = ? \
-             ORDER BY updatedAt DESC LIMIT 1",
-        )
-        .bind(&pattern)
-        .bind(q.version)
-        .bind(q.scope)
-        .bind(q.repo_id)
-        .fetch_optional(&self.pool)
-        .await
+             WHERE key LIKE ?1 ESCAPE '\\' AND version = ?2 AND scope = ?3 AND repoId = ?4 \
+             AND substr(key, 1, length(?5)) = ?5 \
+             ORDER BY updatedAt DESC LIMIT 1"
+        } else {
+            "SELECT * FROM cache_entries \
+             WHERE key LIKE ?1 ESCAPE '\\' AND version = ?2 AND scope = ?3 AND repoId = ?4 \
+             ORDER BY updatedAt DESC LIMIT 1"
+        };
+        let query = sqlx::query_as(sql)
+            .bind(&pattern)
+            .bind(q.version)
+            .bind(q.scope)
+            .bind(q.repo_id);
+        let query = if q.case_sensitive {
+            query.bind(key)
+        } else {
+            query
+        };
+        query.fetch_optional(&self.pool).await
     }
 
     fn as_sqlite_pool(&self) -> Option<&SqlitePool> {

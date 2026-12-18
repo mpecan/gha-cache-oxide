@@ -296,6 +296,10 @@ pub async fn run_conformance_suite(db: &dyn Db) {
     scenarios::match_cache_entry_returns_none_when_no_match(db).await;
     scenarios::match_cache_entry_first_scope_short_circuits_without_restore_keys(db).await;
     scenarios::match_cache_entry_first_scope_wins(db).await;
+    scenarios::strict_match_searches_every_scope_without_restore_keys(db).await;
+    scenarios::strict_match_newest_wins_within_a_try(db).await;
+    scenarios::strict_match_keeps_letter_case(db).await;
+    scenarios::strict_save_keeps_key_and_scope_case(db).await;
     scenarios::finalize_transaction_rollback_is_atomic(db).await;
     scenarios::finalize_transaction_full_commit_shape(db).await;
     scenarios::deleting_storage_location_cascades_to_cache_entry(db).await;
@@ -376,6 +380,10 @@ db_conformance_cases!(
     match_cache_entry_returns_none_when_no_match,
     match_cache_entry_first_scope_short_circuits_without_restore_keys,
     match_cache_entry_first_scope_wins,
+    strict_match_searches_every_scope_without_restore_keys,
+    strict_match_newest_wins_within_a_try,
+    strict_match_keeps_letter_case,
+    strict_save_keeps_key_and_scope_case,
     finalize_transaction_rollback_is_atomic,
     finalize_transaction_full_commit_shape,
     deleting_storage_location_cascades_to_cache_entry,
@@ -421,6 +429,10 @@ db_conformance_cases!(
     match_cache_entry_returns_none_when_no_match,
     match_cache_entry_first_scope_short_circuits_without_restore_keys,
     match_cache_entry_first_scope_wins,
+    strict_match_searches_every_scope_without_restore_keys,
+    strict_match_newest_wins_within_a_try,
+    strict_match_keeps_letter_case,
+    strict_save_keeps_key_and_scope_case,
     finalize_transaction_rollback_is_atomic,
     finalize_transaction_full_commit_shape,
     deleting_storage_location_cascades_to_cache_entry,
@@ -466,6 +478,10 @@ db_conformance_cases!(
     match_cache_entry_returns_none_when_no_match,
     match_cache_entry_first_scope_short_circuits_without_restore_keys,
     match_cache_entry_first_scope_wins,
+    strict_match_searches_every_scope_without_restore_keys,
+    strict_match_newest_wins_within_a_try,
+    strict_match_keeps_letter_case,
+    strict_save_keeps_key_and_scope_case,
     finalize_transaction_rollback_is_atomic,
     finalize_transaction_full_commit_shape,
     deleting_storage_location_cascades_to_cache_entry,
