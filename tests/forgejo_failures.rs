@@ -144,7 +144,10 @@ async fn cleanup_reaps_abandoned_chunked_upload() {
     .await;
     assert_eq!(report.uploads_deleted, 1);
     assert!(srv.db.find_upload_by_id(id).await.unwrap().is_none());
-    assert!(srv.storage.list_folder(&folder).await.unwrap().is_empty());
+    assert_eq!(
+        srv.storage.list_folder(&folder).await.unwrap(),
+        Vec::<gha_cache_oxide::storage::ObjectInfo>::new()
+    );
     assert_eq!(r.commit(id, Some(100)).await, StatusCode::NOT_FOUND);
 }
 

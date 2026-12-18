@@ -174,7 +174,7 @@ mod tests {
 
         assert_eq!(deleted, 0);
         assert!(db.find_upload_by_id(id).await.unwrap().is_some());
-        assert!(storage.deleted_folders().is_empty());
+        assert_eq!(storage.deleted_folders(), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -195,7 +195,7 @@ mod tests {
             "row with recent lastPartUploadedAt must NOT be deleted"
         );
         assert!(db.find_upload_by_id(id).await.unwrap().is_some());
-        assert!(storage.deleted_folders().is_empty());
+        assert_eq!(storage.deleted_folders(), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -314,6 +314,6 @@ mod tests {
         let db = fresh_db().await;
         let storage = FakeStorage::new();
         assert_eq!(run(&db, &storage, STALENESS_MS + 1).await, 0);
-        assert!(storage.deleted_folders().is_empty());
+        assert_eq!(storage.deleted_folders(), Vec::<String>::new());
     }
 }

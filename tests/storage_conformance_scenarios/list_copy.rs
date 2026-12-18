@@ -30,12 +30,9 @@ pub async fn list_folder_returns_sorted_relative_names_with_sizes(h: &Harness) {
 }
 
 pub async fn list_missing_folder_is_empty(h: &Harness) {
-    assert!(
-        h.adapter
-            .list_folder("no-such-dir")
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        h.adapter.list_folder("no-such-dir").await.unwrap(),
+        Vec::<gha_cache_oxide::storage::ObjectInfo>::new()
     );
 }
 

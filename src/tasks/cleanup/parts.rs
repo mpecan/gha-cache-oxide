@@ -186,7 +186,7 @@ mod tests {
         let part_count = run(&db, &storage, NOW).await;
 
         assert_eq!(part_count, 0);
-        assert!(storage.deleted_folders().is_empty());
+        assert_eq!(storage.deleted_folders(), Vec::<String>::new());
         let row = db
             .find_location_for_entry(&entry_id)
             .await
@@ -212,7 +212,7 @@ mod tests {
         let part_count = run(&db, &storage, NOW).await;
 
         assert_eq!(part_count, 0);
-        assert!(storage.deleted_folders().is_empty());
+        assert_eq!(storage.deleted_folders(), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -242,6 +242,6 @@ mod tests {
         let db = fresh_db().await;
         let storage = FakeStorage::new();
         assert_eq!(run(&db, &storage, NOW).await, 0);
-        assert!(storage.deleted_folders().is_empty());
+        assert_eq!(storage.deleted_folders(), Vec::<String>::new());
     }
 }

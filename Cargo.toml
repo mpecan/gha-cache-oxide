@@ -5,7 +5,7 @@ members = ["crates/orpc-server"]
 name = "gha-cache-oxide"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/mpecan/gha-cache-oxide"
 description = "A Rust port of falcondev-oss/github-actions-cache-server — a self-hostable, drop-in replacement for GitHub's Actions cache."
@@ -30,7 +30,7 @@ cron = "0.17"
 futures = "0.3"
 hex = "0.4"
 hmac = "0.13"
-jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 object_store = { version = "0.14", features = ["aws", "gcp"] }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
@@ -49,13 +49,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 url = "2"
 orpc-server = { path = "crates/orpc-server" }
 utoipa = { version = "6", features = ["axum_extras", "url"] }
-utoipa-axum = "0.3"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["async_tokio"] }
 proptest = "1"
-rsa = "0.9"
+rsa = "0.10"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 wiremock = "0.6"

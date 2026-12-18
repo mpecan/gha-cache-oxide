@@ -1,6 +1,6 @@
 # Issue #46 — the gate CLAUDE.md mandates pre-commit, lifted into Actions.
 # Four parallel jobs (fmt / clippy / doc / test). Toolchain version is read
-# from `rust-toolchain.toml` (1.98.1) by `actions-rust-lang/setup-rust-toolchain`.
+# from `rust-toolchain.toml` (1.100.1) by `actions-rust-lang/setup-rust-toolchain`.
 #
 # Issue #47 — two further jobs run the `#[ignore]`-gated conformance suites
 # against real backends (Postgres, MySQL, Garage, fake-gcs-server).
@@ -31,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # `setup-rust-toolchain` reads `rust-toolchain.toml` natively — single
-      # source of truth for the pinned 1.98.1 toolchain + rustfmt + clippy.
+      # source of truth for the pinned 1.100.1 toolchain + rustfmt + clippy.
       # `build-warnings: warn` overrides the action's `deny` default (v2 sets
       # cargo's `build.warnings`); warnings are gated explicitly per job
       # (clippy/doc) instead, so the gate is never silent.

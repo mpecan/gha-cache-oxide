@@ -49,7 +49,7 @@ use gha_cache_oxide::db::{Db, SqliteDb};
 use gha_cache_oxide::state::AppState;
 use gha_cache_oxide::storage::{FilesystemAdapter, StorageAdapter};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -86,8 +86,8 @@ fn write_token() -> String {
     static TOKEN: OnceLock<String> = OnceLock::new();
     TOKEN
         .get_or_init(|| {
-            let mut rng = rsa::rand_core::OsRng;
-            let private = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+            let mut rng = rand::rng();
+            let private = PrivateKey::new(&mut rng, 2048).unwrap();
             let pem = private
                 .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
                 .unwrap()

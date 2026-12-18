@@ -28,7 +28,7 @@ use gha_cache_oxide::state::AppState;
 use gha_cache_oxide::storage::{ByteStream, FilesystemAdapter, StorageAdapter, StorageError};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use rsa::pkcs1::EncodeRsaPrivateKey;
-use rsa::{RsaPrivateKey, RsaPublicKey, traits::PublicKeyParts};
+use rsa::{PrivateKey, traits::PublicKeyParts};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use url::Url;
@@ -46,8 +46,8 @@ static KEY: OnceLock<KeyFixture> = OnceLock::new();
 
 fn key() -> &'static KeyFixture {
     KEY.get_or_init(|| {
-        let mut rng = rsa::rand_core::OsRng;
-        let private = RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA key");
+        let mut rng = rand::rng();
+        let private = PrivateKey::new(&mut rng, 2048).expect("generate RSA key");
         let private_pem = private
             .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
             .unwrap()
@@ -64,11 +64,11 @@ struct StaticFetcher;
 #[async_trait::async_trait]
 impl JwksFetcher for StaticFetcher {
     async fn fetch(&self) -> Result<Vec<JwkEntry>, AuthError> {
-        let mut rng = rsa::rand_core::OsRng;
-        let private = RsaPrivateKey::new(&mut rng, 2048).expect("kg");
-        let public = RsaPublicKey::from(&private);
-        let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.n().to_bytes_be());
-        let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.e().to_bytes_be());
+        let mut rng = rand::rng();
+        let private = PrivateKey::new(&mut rng, 2048).expect("kg");
+        let public = private.to_public_key();
+        let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.n_bytes());
+        let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.e_bytes());
         Ok(vec![JwkEntry {
             kid: "test".into(),
             n,

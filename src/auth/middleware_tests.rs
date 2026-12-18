@@ -17,9 +17,9 @@ use axum::routing::get;
 use axum::{Router, middleware as axum_mw};
 use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use rsa::PrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
-use rsa::{RsaPrivateKey, RsaPublicKey};
 use serde_json::json;
 use tower::ServiceExt;
 
@@ -44,15 +44,15 @@ static KEY_FIXTURE: OnceLock<KeyFixture> = OnceLock::new();
 
 fn key_fixture() -> &'static KeyFixture {
     KEY_FIXTURE.get_or_init(|| {
-        let mut rng = rsa::rand_core::OsRng;
-        let private = RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA key");
+        let mut rng = rand::rng();
+        let private = PrivateKey::new(&mut rng, 2048).expect("generate RSA key");
         let private_pem = private
             .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
             .unwrap()
             .to_string();
-        let public = RsaPublicKey::from(&private);
-        let n = base64url_noopad(&public.n().to_bytes_be());
-        let e = base64url_noopad(&public.e().to_bytes_be());
+        let public = private.to_public_key();
+        let n = base64url_noopad(&public.n_bytes());
+        let e = base64url_noopad(&public.e_bytes());
         KeyFixture {
             private_pem,
             jwk: JwkEntry {
@@ -274,8 +274,8 @@ async fn invalid_signature_returns_401() {
     let fixture = key_fixture();
     // Mint the token with a DIFFERENT private key — signature won't
     // match `fixture.jwk`.
-    let mut rng = rsa::rand_core::OsRng;
-    let wrong_private = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let mut rng = rand::rng();
+    let wrong_private = PrivateKey::new(&mut rng, 2048).unwrap();
     let wrong_pem = wrong_private
         .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
         .unwrap()
@@ -423,8 +423,8 @@ async fn skip_validation_decodes_without_verifying() {
     // Different kid, different private key — signature is meaningless.
     // With skip_validation the middleware must still accept the token
     // and populate the scope.
-    let mut rng = rsa::rand_core::OsRng;
-    let unrelated = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let mut rng = rand::rng();
+    let unrelated = PrivateKey::new(&mut rng, 2048).unwrap();
     let unrelated_pem = unrelated
         .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
         .unwrap()
