@@ -194,16 +194,23 @@ async fn a_live_upload_behind_expired_ones_is_under_way() {
     );
     assert_eq!(count_uploads(&fx.db).await, 0);
 
-    let fresh = crate::db::entities::NewUpload {
-        id: crate::db::id::new_upload_id(),
+    // The expired row goes in first, with the lower id, so whichever
+    // order the driver scans in (insertion or primary key) it is met
+    // ahead of the live one and must be skipped and discarded.
+    let upload = |id, folder_name, created_at_ms, task| crate::db::entities::NewUpload {
+        id,
         coord: coord(),
-        folder_name: "fresh",
-        created_at_ms: crate::db::id::now_ms(),
-        task_id: Some(9),
+        folder_name,
+        created_at_ms,
+        task_id: Some(task),
         cache_size: None,
     };
+    fx.db
+        .create_upload(upload(1, "expired", 0, 10))
+        .await
+        .unwrap();
+    let fresh = upload(2, "fresh", crate::db::id::now_ms(), 9);
     fx.db.create_upload(fresh).await.unwrap();
-    seed_task_upload(&fx, Some(10), (0, 0, 0)).await;
     assert!(
         upload_under_way(
             &fx.db,
@@ -215,4 +222,10 @@ async fn a_live_upload_behind_expired_ones_is_under_way() {
         .await
         .unwrap()
     );
+    assert_eq!(
+        count_uploads(&fx.db).await,
+        1,
+        "the expired row was discarded, the live one kept"
+    );
+    assert!(fx.db.find_upload_by_id(2).await.unwrap().is_some());
 }
