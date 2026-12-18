@@ -60,7 +60,7 @@ pub struct JwksCache {
 
 impl JwksCache {
     /// Constructs a cache backed by `fetcher` that fetches at most once
-    /// per [`DEFAULT_REFETCH_INTERVAL`]. The cache starts empty; the
+    /// per `DEFAULT_REFETCH_INTERVAL` (10 s). The cache starts empty; the
     /// first lookup will trigger a fetch.
     #[must_use]
     pub fn new(fetcher: Arc<dyn JwksFetcher>) -> Self {
