@@ -75,15 +75,20 @@ impl DbTx for MysqlTx<'_> {
             query.fetch_optional(&mut *self.tx).await?;
 
         if let Some((entry_id, old_location_id, old_folder_name)) = existing {
-            // Saving again keeps the entry's id: revoke the download
+            // Saving again keeps the entry's id. Repoint the entry first,
+            // so its row lock is taken before the revoke locks anything
+            // in `download_grants`: a lookup minting a grant takes a
+            // shared lock on the entry and then inserts a grant, and on
+            // MySQL a revoke run first (gap locks on the grants' entry
+            // index) deadlocks with it. Then revoke the download
             // addresses handed out for the archive being replaced.
-            crate::db::grants::mysql_revoke(&mut self.tx, &entry_id).await?;
             sqlx::query("UPDATE cache_entries SET `updatedAt` = ?, `locationId` = ? WHERE id = ?")
                 .bind(now_ms)
                 .bind(new_location_id)
                 .bind(&entry_id)
                 .execute(&mut *self.tx)
                 .await?;
+            crate::db::grants::mysql_revoke(&mut self.tx, &entry_id).await?;
             Ok(Some(PreviousLocation {
                 id: old_location_id,
                 folder_name: old_folder_name,

@@ -5,8 +5,11 @@
 //! connection mints a grant, so they run only where a second writer can
 //! proceed (or wait for the commit) while the first is open. `SQLite`'s
 //! single writer makes these races impossible (the mint waits for the
-//! whole transaction), so the suite does not list them for it.
+//! whole transaction), so the suite does not list them for it, except
+//! [`saves_again_racing_mints_all_succeed`], which only needs each
+//! side to wait for the other.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gha_cache_oxide::db::Db;
@@ -107,4 +110,61 @@ pub async fn grant_minted_during_a_removal_is_a_miss(db: &dyn Db) {
                 .is_none()
         );
     }
+}
+
+/// Saves-again of one entry racing lookups that keep minting grants
+/// for it: every save and every mint succeeds, and a mint after a save
+/// names the archive it saved. On `MySQL` a save that revoked the
+/// entry's grants before taking the entry's row lock deadlocked with a
+/// mint between the two (the mint's shared lock on the entry, then its
+/// insert into the gap the revoke locked), and one of them failed.
+pub async fn saves_again_racing_mints_all_succeed(db: &dyn Db) {
+    let scope = "scn-race-resave";
+    let entry = seed(db, scope).await;
+    let saving = AtomicBool::new(true);
+    let mint_loop = || async {
+        let mut minted = 0_u32;
+        while saving.load(Ordering::SeqCst) {
+            let m = db.create_download_grant(&entry, 20_000).await;
+            let m = m.unwrap_or_else(|e| panic!("a mint failed: {e}"));
+            assert!(m.is_some(), "the entry exists throughout");
+            minted += 1;
+        }
+        minted
+    };
+    let saves = async {
+        for round in 0..30 {
+            let location = format!("loc-{scope}-{round}");
+            let mut tx = db.begin().await.unwrap();
+            tx.insert_storage_location(&location, &format!("folder-{round}"), 1)
+                .await
+                .unwrap();
+            let saved = tx
+                .upsert_cache_entry(scoped_coord(scope), &location, 2_000 + round, true)
+                .await;
+            saved.unwrap_or_else(|e| panic!("round {round}: the save failed: {e}"));
+            tx.commit()
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: the commit failed: {e}"));
+        }
+        saving.store(false, Ordering::SeqCst);
+    };
+    let (minted, ()) = tokio::join!(
+        futures::future::join_all((0..4).map(|_| mint_loop())),
+        saves
+    );
+    assert!(
+        minted.iter().sum::<u32>() > 0,
+        "no mint ran during the saves"
+    );
+
+    let token = db.create_download_grant(&entry, 20_000).await.unwrap();
+    let resolved = db
+        .find_location_for_grant(&token.expect("minted"), 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved.map(|l| l.id).as_deref(),
+        Some("loc-scn-race-resave-29")
+    );
 }
