@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::Context;
 use std::time::Duration;
 
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 
 use super::{ChunkClaimGuard, release_until_done};
@@ -142,16 +142,21 @@ async fn a_failed_release_is_retried_until_it_lands() {
     assert!(rx.try_recv().is_ok(), "told after the first attempt");
 }
 
+/// The first attempt is reported while the retry is still held back:
+/// the report cannot have waited for the retries.
 #[tokio::test]
 async fn the_first_attempt_is_reported_before_the_retries() {
     let tries = Arc::new(AtomicU32::new(0));
-    let counted = Arc::clone(&tries);
+    let gate = Arc::new(Notify::new());
+    let (counted, retry_gate) = (Arc::clone(&tries), Arc::clone(&gate));
     let attempt = move || {
         let n = counted.fetch_add(1, Ordering::SeqCst);
+        let retry_gate = Arc::clone(&retry_gate);
         async move {
             if n < 1 {
                 Err(sqlx::Error::PoolTimedOut)
             } else {
+                retry_gate.notified().await;
                 Ok(true)
             }
         }
@@ -159,7 +164,12 @@ async fn the_first_attempt_is_reported_before_the_retries() {
     let (tx, rx) = oneshot::channel();
     let until = Instant::now() + Duration::from_secs(60);
     let task = tokio::spawn(release_until_done(attempt, 1, until, tx));
-    rx.await.unwrap();
+    let reported = tokio::time::timeout(Duration::from_secs(5), rx).await;
+    reported
+        .expect("the first attempt was not reported while the retry was held back")
+        .unwrap();
+    assert_eq!(tries.load(Ordering::SeqCst), 1, "reported after one try");
+    gate.notify_one();
     assert!(task.await.unwrap());
     assert_eq!(tries.load(Ordering::SeqCst), 2);
 }
