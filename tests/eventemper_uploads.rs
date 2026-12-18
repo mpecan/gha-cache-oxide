@@ -415,3 +415,26 @@ async fn unreadable_size_bytes_is_malformed() {
         .await;
     }
 }
+
+/// A v2 upload's storage folder is a fresh UUID, never the numeric
+/// upload id: a committed entry keeps its upload's folder after the
+/// upload row is gone, so an id drawn again must not lead a new upload
+/// (from any repository or scope) into that entry's folder (Eventemper
+/// spec, `Scopes` and `TransferAddresses`).
+#[tokio::test]
+async fn v2_upload_folder_is_a_uuid_not_the_numeric_id() {
+    let srv = serve(ServiceProfile::Eventemper).await;
+    let upload = srv.reserve(&write_token(), "folder").await;
+    let row = srv
+        .db
+        .find_upload_by_transfer_token(address_id(&upload))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(row.folder_name, row.id.to_string());
+    assert!(
+        uuid::Uuid::parse_str(&row.folder_name).is_ok(),
+        "{}",
+        row.folder_name
+    );
+}

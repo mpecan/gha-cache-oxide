@@ -4,6 +4,8 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
+use crate::auth::ScopeEntry;
+use crate::db::entities::MatchRules;
 
 #[test]
 fn find_write_scope_picks_first_with_permission_gte_2() {

@@ -51,19 +51,24 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{CacheScope, ScopeEntry, require_github_token};
+use crate::auth::{CacheScope, require_github_token};
 use crate::cache::{
     CompleteUploadError, CompleteUploadParams, complete_upload, match_servable_entry,
     upload_under_way,
 };
 use crate::config::ServiceProfile;
-use crate::db::entities::{
-    CacheEntry, CacheEntryCoord, MatchRequest, MatchRules, NewUpload, Upload,
-};
+use crate::db::entities::{CacheEntry, CacheEntryCoord, MatchRequest, NewUpload};
 use crate::db::id::{new_upload_id, now_ms};
 use crate::routes::errors::{Refusal, Surface, internal_error, refuse};
 use crate::routes::proxy::twirp_fallbacks;
 use crate::state::AppState;
+
+mod profile;
+
+#[cfg(test)]
+use profile::scopes_by_permission_desc;
+pub(crate) use profile::{find_write_scope, lookup_scopes, match_rules};
+use profile::{upload_address_id, upload_folder};
 
 /// Builds the Twirp sub-router with the auth middleware applied.
 /// Expected to be `nest`ed under the full `CacheService` path in `lib.rs`.
@@ -102,9 +107,8 @@ struct FinalizeBody {
     size_bytes: Option<serde_json::Value>,
 }
 
-/// The size the finalize must make: the declared `size_bytes` in the
-/// `eventemper` profile (spec `V2Calls`), none in the `github` profile.
-/// An unreadable `size_bytes` is refused as `request.malformed`.
+/// The size the finalize must make (`eventemper`, spec `V2Calls`);
+/// unreadable is `request.malformed`. `github` checks none.
 fn expected_size(profile: ServiceProfile, body: &FinalizeBody) -> Result<Option<u64>, Response> {
     if profile != ServiceProfile::Eventemper {
         return Ok(None);
@@ -113,9 +117,8 @@ fn expected_size(profile: ServiceProfile, body: &FinalizeBody) -> Result<Option<
         .map_err(|()| refuse_twirp(profile, Refusal::Malformed, "size_bytes is not an int64"))
 }
 
-/// The declared `size_bytes`, a protobuf `int64`: protobuf JSON writes
-/// it as a decimal string, Go clients may send a number; both are
-/// accepted. `Ok(None)` when absent; `Err` when it is neither.
+/// `size_bytes`, a protobuf `int64`: a decimal string (protobuf JSON)
+/// or a number (Go clients). `Ok(None)` when absent.
 fn declared_size(raw: Option<&serde_json::Value>) -> Result<Option<u64>, ()> {
     match raw {
         None | Some(serde_json::Value::Null) => Ok(None),
@@ -200,7 +203,7 @@ async fn create_cache_entry(
     }
 
     let id = new_upload_id();
-    let folder = id.to_string();
+    let folder = upload_folder(profile, id);
     let new_upload = NewUpload {
         id,
         coord,
@@ -402,66 +405,6 @@ async fn resolve_download_url(state: &AppState, entry: &CacheEntry) -> Result<St
 }
 
 // -- Helpers -------------------------------------------------------------
-
-/// The scope a save writes to. No sorting — the order matches
-/// whatever the token carries.
-///
-/// - `github`: first scope with `Permission >= 2`, mirroring upstream's
-///   `scopes.find(s => s.Permission >= 2)`.
-/// - `eventemper`: the scope with `Permission == 3` (spec `Scopes`: "a
-///   save writes in the one scope with permission 3"). The forge mints
-///   at most one; should a token carry several, the first is used.
-pub(crate) fn find_write_scope(profile: ServiceProfile, scope: &CacheScope) -> Option<&str> {
-    let writable = |s: &&ScopeEntry| match profile {
-        ServiceProfile::Github => s.permission >= 2,
-        ServiceProfile::Eventemper => s.permission == 3,
-    };
-    scope.scopes.iter().find(writable).map(|s| s.scope.as_str())
-}
-
-/// The scopes a lookup searches, in order.
-///
-/// - `github`: by permission, highest first (upstream's sort).
-/// - `eventemper`: as the token's `ac` lists them, unsorted (spec
-///   `Scopes`: "a lookup searches the scopes in that order").
-pub(crate) fn lookup_scopes(profile: ServiceProfile, scopes: &[ScopeEntry]) -> Vec<String> {
-    match profile {
-        ServiceProfile::Github => scopes_by_permission_desc(scopes),
-        ServiceProfile::Eventemper => scopes.iter().map(|s| s.scope.clone()).collect(),
-    }
-}
-
-/// The key-matching rules for a profile: upstream's for `github`, the
-/// spec's `KeyMatching` for `eventemper`.
-pub(crate) const fn match_rules(profile: ServiceProfile) -> MatchRules {
-    match profile {
-        ServiceProfile::Github => MatchRules::Upstream,
-        ServiceProfile::Eventemper => MatchRules::Strict,
-    }
-}
-
-/// Stable sort of scopes by `permission` descending, mirroring
-/// upstream's `sortBy([prop('Permission'), 'desc'])` used by
-/// `GetCacheEntryDownloadURL`. Equal permissions retain input order.
-fn scopes_by_permission_desc(scopes: &[ScopeEntry]) -> Vec<String> {
-    let mut out: Vec<&ScopeEntry> = scopes.iter().collect();
-    out.sort_by_key(|s| std::cmp::Reverse(s.permission));
-    out.into_iter().map(|s| s.scope.clone()).collect()
-}
-
-/// The id `signed_upload_url` names (Eventemper spec,
-/// `TransferAddresses`):
-///
-/// - `github`: the numeric upload id, as upstream does.
-/// - `eventemper`: the row's 128-bit transfer token, since the address
-///   is the transfer's only credential and the numeric id has about 33
-///   bits. `None` if the row has none, which `create_upload` rules out.
-fn upload_address_id(profile: ServiceProfile, upload: &Upload) -> Option<String> {
-    match profile {
-        ServiceProfile::Github => Some(upload.id.to_string()),
-        ServiceProfile::Eventemper => upload.transfer_token.clone(),
-    }
-}
 
 pub(crate) fn trim_slash(url: &str) -> &str {
     url.trim_end_matches('/')
