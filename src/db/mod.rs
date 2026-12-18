@@ -26,6 +26,7 @@ pub mod entities;
 pub mod id;
 mod mysql;
 mod postgres;
+mod reserve;
 mod sqlite;
 mod tx;
 
@@ -107,6 +108,19 @@ pub trait Db: Send + Sync {
     /// # Errors
     /// Returns `sqlx::Error` on insert or read-back failure.
     async fn create_upload(&self, u: NewUpload<'_>) -> Result<Upload, sqlx::Error>;
+
+    /// As [`Self::create_upload`], but only while no upload is at
+    /// `u.coord` (compared as [`Self::find_upload_by_coord`] does with
+    /// `case_sensitive`), atomically: of concurrent reservations of one
+    /// coordinate exactly one inserts. `None` when an upload is there.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on lock, insert or read-back failure.
+    async fn reserve_upload(
+        &self,
+        u: NewUpload<'_>,
+        case_sensitive: bool,
+    ) -> Result<Option<Upload>, sqlx::Error>;
 
     /// Reads a row from `uploads` by primary key.
     ///

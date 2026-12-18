@@ -57,7 +57,7 @@ use crate::cache::{
     upload_under_way,
 };
 use crate::config::ServiceProfile;
-use crate::db::entities::{CacheEntry, CacheEntryCoord, MatchRequest, NewUpload};
+use crate::db::entities::{CacheEntry, CacheEntryCoord, MatchRequest, NewUpload, Upload};
 use crate::db::id::{new_upload_id, now_ms};
 use crate::routes::errors::{Refusal, Surface, internal_error, refuse};
 use crate::routes::proxy::twirp_fallbacks;
@@ -213,12 +213,17 @@ async fn create_cache_entry(
         task_id: scope.task_id,
         cache_size: None,
     };
-    let upload = match state.db.create_upload(new_upload).await {
-        Ok(u) => u,
-        Err(e) => return internal_error(&e.to_string()),
-    };
+    // Atomic: `None` if a racing reservation landed since the check.
+    match state.db.reserve_upload(new_upload, case_sensitive).await {
+        Ok(Some(upload)) => reserved_response(&state, &upload),
+        Ok(None) => Json(OkFalse { ok: false }).into_response(),
+        Err(e) => internal_error(&e.to_string()),
+    }
+}
 
-    let Some(address_id) = upload_address_id(profile, &upload) else {
+/// `CreateCacheEntry`'s answer for a reserved `upload`.
+fn reserved_response(state: &AppState, upload: &Upload) -> Response {
+    let Some(address_id) = upload_address_id(state.config.service_profile, upload) else {
         return internal_error("upload row has no transfer token");
     };
     let url = format!(

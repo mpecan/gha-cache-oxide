@@ -120,6 +120,17 @@ impl Db for MysqlDb {
             .ok_or(sqlx::Error::RowNotFound)
     }
 
+    async fn reserve_upload(
+        &self,
+        u: NewUpload<'_>,
+        case_sensitive: bool,
+    ) -> Result<Option<Upload>, sqlx::Error> {
+        if !super::reserve::mysql(&self.pool, &u, case_sensitive).await? {
+            return Ok(None);
+        }
+        self.find_upload_by_id(u.id).await
+    }
+
     async fn find_upload_by_id(&self, id: i64) -> Result<Option<Upload>, sqlx::Error> {
         sqlx::query_as("SELECT * FROM uploads WHERE id = ?")
             .bind(id)

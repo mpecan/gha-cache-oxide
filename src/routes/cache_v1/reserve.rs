@@ -66,12 +66,7 @@ pub(super) async fn reserve(
     )
     .await;
     match under_way {
-        Ok(true) => {
-            return refuse_v1(
-                Refusal::UploadInProgress,
-                "An upload of this key and version is already under way.",
-            );
-        }
+        Ok(true) => return in_progress(),
         Ok(false) => {}
         Err(e) => return internal_error(&e.to_string()),
     }
@@ -87,10 +82,20 @@ pub(super) async fn reserve(
         task_id: scope.task_id,
         cache_size: body.cache_size,
     };
-    match state.db.create_upload(upload).await {
-        Ok(u) => (StatusCode::CREATED, Json(Reserved { cache_id: u.id })).into_response(),
+    // Atomic: a reservation that raced past the check above and landed
+    // first makes this one under way too.
+    match state.db.reserve_upload(upload, true).await {
+        Ok(Some(u)) => (StatusCode::CREATED, Json(Reserved { cache_id: u.id })).into_response(),
+        Ok(None) => in_progress(),
         Err(e) => internal_error(&e.to_string()),
     }
+}
+
+fn in_progress() -> Response {
+    refuse_v1(
+        Refusal::UploadInProgress,
+        "An upload of this key and version is already under way.",
+    )
 }
 
 #[allow(clippy::result_large_err)]

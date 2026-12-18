@@ -383,3 +383,92 @@ pub async fn reserved_cache_size_round_trips(db: &dyn Db) {
         .unwrap();
     assert_eq!(by_task.cache_size, None, "no size declared");
 }
+
+fn reservation(id: i64, coord: CacheEntryCoord<'_>) -> NewUpload<'_> {
+    NewUpload {
+        id,
+        coord,
+        folder_name: "fldr-reserve",
+        created_at_ms: 1_700_000_000_000,
+        task_id: Some(7),
+        cache_size: None,
+    }
+}
+
+/// `reserve_upload` inserts only while no upload is at the coordinate:
+/// a second reservation of it gets `None`, any other coordinate (each
+/// field on its own, and `key` / `scope` case on the strict rule) gets
+/// its own row, and once the upload is gone the coordinate is free.
+pub async fn reserve_upload_refuses_a_taken_coordinate(db: &dyn Db) {
+    let coord = scoped_coord("scn-reserve");
+    let first = db
+        .reserve_upload(reservation(new_upload_id(), coord), true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.task_id, Some(7));
+    assert!(first.transfer_token.is_some());
+    for case_sensitive in [true, false] {
+        let again = db
+            .reserve_upload(reservation(new_upload_id(), coord), case_sensitive)
+            .await
+            .unwrap();
+        assert!(again.is_none(), "case_sensitive={case_sensitive}");
+    }
+    for other in [
+        CacheEntryCoord {
+            key: "other-key",
+            ..coord
+        },
+        CacheEntryCoord {
+            version: "v2",
+            ..coord
+        },
+        CacheEntryCoord {
+            scope: "scn-reserve-2",
+            ..coord
+        },
+        CacheEntryCoord {
+            repo_id: "43",
+            ..coord
+        },
+        CacheEntryCoord {
+            key: "CACHE-KEY",
+            ..coord
+        },
+        CacheEntryCoord {
+            scope: "SCN-RESERVE",
+            ..coord
+        },
+    ] {
+        let row = db
+            .reserve_upload(reservation(new_upload_id(), other), true)
+            .await
+            .unwrap();
+        assert!(row.is_some(), "{other:?}");
+    }
+    db.delete_upload(first.id).await.unwrap();
+    assert!(
+        db.reserve_upload(reservation(new_upload_id(), coord), true)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// Of concurrent reservations of one coordinate exactly one inserts
+/// (Eventemper spec, `V2Calls` / `V1Calls`: the others are told an
+/// upload is under way).
+pub async fn concurrent_reservations_insert_exactly_one(db: &dyn Db) {
+    let coord = scoped_coord("scn-reserve-race");
+    let ids: Vec<i64> = (0..8).map(|_| new_upload_id()).collect();
+    let results = futures::future::join_all(
+        ids.iter()
+            .map(|id| db.reserve_upload(reservation(*id, coord), true)),
+    )
+    .await;
+    let won: Vec<_> = results.into_iter().filter_map(Result::unwrap).collect();
+    assert_eq!(won.len(), 1, "{won:?}");
+    let row = db.find_upload_by_coord(coord, true).await.unwrap().unwrap();
+    assert_eq!(row.id, won[0].id);
+}

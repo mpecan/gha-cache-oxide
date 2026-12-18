@@ -104,6 +104,18 @@ impl Db for SqliteDb {
             .ok_or(sqlx::Error::RowNotFound)
     }
 
+    async fn reserve_upload(
+        &self,
+        u: NewUpload<'_>,
+        // `=` already compares byte for byte here.
+        _case_sensitive: bool,
+    ) -> Result<Option<Upload>, sqlx::Error> {
+        if !super::reserve::sqlite(&self.pool, &u).await? {
+            return Ok(None);
+        }
+        self.find_upload_by_id(u.id).await
+    }
+
     async fn find_upload_by_id(&self, id: i64) -> Result<Option<Upload>, sqlx::Error> {
         sqlx::query_as("SELECT * FROM uploads WHERE id = ?")
             .bind(id)
