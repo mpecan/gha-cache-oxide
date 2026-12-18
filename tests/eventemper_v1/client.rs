@@ -158,7 +158,7 @@ pub async fn save_v2(srv: &Server, token: &str, key: &str, archive: &str) {
         .twirp(
             "FinalizeCacheEntryUpload",
             Some(token),
-            &json!({"key": key, "version": VERSION}).to_string(),
+            &json!({"key": key, "version": VERSION, "size_bytes": archive.len()}).to_string(),
         )
         .await;
     let body: Value = resp.json().await.unwrap();

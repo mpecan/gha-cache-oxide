@@ -51,6 +51,11 @@ fn key() -> &'static KeyFixture {
     })
 }
 
+/// The fixture key's JWK, as the forge's key set publishes it.
+pub fn fixture_jwk() -> JwkEntry {
+    key().jwk.clone()
+}
+
 /// Serves the fixture key as the key set.
 pub struct StaticFetcher;
 
@@ -69,6 +74,11 @@ pub fn cache_token(scopes: &Value) -> String {
 
 /// [`cache_token`] for the given `task_id` (decimal text).
 pub fn cache_token_for_task(scopes: &Value, task_id: &str) -> String {
+    cache_token_with_ids(scopes, task_id, "42")
+}
+
+/// [`cache_token`] with the given `task_id` and `repository_id` claims.
+pub fn cache_token_with_ids(scopes: &Value, task_id: &str, repository_id: &str) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -81,7 +91,7 @@ pub fn cache_token_for_task(scopes: &Value, task_id: &str) -> String {
         "exp": now + 300,
         "jti": "refusal-jti",
         "task_id": task_id,
-        "repository_id": "42",
+        "repository_id": repository_id,
         "ac": serde_json::to_string(scopes).unwrap(),
     });
     let mut header = Header::new(Algorithm::RS256);
@@ -118,12 +128,22 @@ pub async fn serve_with(
     profile: ServiceProfile,
     tweak: impl FnOnce(AppConfig) -> AppConfig,
 ) -> Server {
+    let jwks = Arc::new(JwksCache::new(Arc::new(StaticFetcher)));
+    serve_with_jwks(profile, jwks, tweak).await
+}
+
+/// [`serve_with`], verifying tokens against `jwks` instead of the
+/// fixture key set.
+pub async fn serve_with_jwks(
+    profile: ServiceProfile,
+    jwks: Arc<JwksCache>,
+    tweak: impl FnOnce(AppConfig) -> AppConfig,
+) -> Server {
     let tmp = TempDir::new().unwrap();
     let db = SqliteDb::connect_in_memory().await.unwrap();
     db.migrate().await.unwrap();
     let db: Arc<dyn Db> = Arc::new(db);
     let storage = Arc::new(FilesystemAdapter::new(tmp.path()).unwrap());
-    let jwks = Arc::new(JwksCache::new(Arc::new(StaticFetcher)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let defaults = AppConfig::test_defaults(

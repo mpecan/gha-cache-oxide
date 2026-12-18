@@ -152,7 +152,8 @@ fn validation_for(token: &TokenConfig, eventemper: bool) -> Validation {
 /// Turns a `Claims` payload into the runtime `CacheScope` used by handlers.
 ///
 /// The `eventemper` profile also requires `repository_id` and `task_id`
-/// as decimal text (`TheCacheTokenCarriesTheScope`); the `github`
+/// as positive decimal text fitting an `i64`
+/// (`TheCacheTokenCarriesTheScope`); the `github`
 /// profile keeps upstream's checks and ignores `task_id`.
 fn build_cache_scope(claims: Claims, eventemper: bool) -> Result<CacheScope, AuthError> {
     let ac = claims.ac.ok_or(AuthError::MissingScopes)?;
@@ -189,39 +190,72 @@ fn build_cache_scope(claims: Claims, eventemper: bool) -> Result<CacheScope, Aut
     })
 }
 
-/// Parses decimal text: ASCII digits only (no sign, no whitespace),
-/// fitting an `i64` so it stores in every DB driver's integer column.
+/// Parses an id claim: ASCII decimal digits only (no sign, no
+/// whitespace), fitting an `i64` so it stores in every DB driver's
+/// integer column, and positive: `0` names no task or repository.
 fn parse_decimal(raw: &str) -> Option<i64> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    raw.parse::<i64>().ok()
+    raw.parse::<i64>().ok().filter(|id| *id > 0)
 }
 
-/// Builds the 401 response.
+/// Builds the refusal for a token that was not accepted.
 ///
-/// `github` profile: a body shaped like upstream's h3 `createError`
-/// output (`{statusCode, message}`) so mixed-deployment operators see
-/// consistent error payloads.
+/// `github` profile: 401 with a body shaped like upstream's h3
+/// `createError` output (`{statusCode, message}`) so mixed-deployment
+/// operators see consistent error payloads, a key-set outage included.
 ///
-/// `eventemper` profile: the stable code `access.sign_in_required` in
-/// the guarded surface's shape: on twirp, twirp's own
-/// (`{code: "unauthenticated", msg}`) plus the stable code; on the
-/// first-version paths, `{code, message}`. The reason is logged, not
-/// sent, so a caller learns nothing about why its token failed.
+/// `eventemper` profile, in the guarded surface's shape (on twirp,
+/// twirp's own `{code, msg}` plus the stable code; on the first-version
+/// paths, `{code, message}`):
+///
+/// - the forge's key set could not be fetched ([`AuthError::JwksFetch`]):
+///   503 `actions.cache_key_set_unavailable`, the sentence naming the
+///   key set's address, as no token can be verified until it is back;
+/// - any other failure: 401 `access.sign_in_required`. The reason is
+///   logged, not sent, so a caller learns nothing about why its token
+///   failed.
 fn unauthorized_response(config: &AppConfig, surface: Surface, err: &AuthError) -> Response {
-    let message = if config.is_eventemper() {
-        tracing::info!(reason = %err, "refused cache token");
-        "A valid cache token is required.".to_owned()
-    } else {
-        err.to_string()
-    };
+    let profile = config.service_profile;
+    if !config.is_eventemper() {
+        return refuse(profile, surface, Refusal::SignInRequired, &err.to_string());
+    }
+    if let AuthError::JwksFetch(reason) = err {
+        let address = redacted_address(&config.token.jwks_url);
+        tracing::warn!(
+            reason = %reason,
+            jwks_url = %address,
+            "refused cache token: the key set is unavailable"
+        );
+        let message = format!(
+            "The cache service could not reach the forge's key set at {address}, \
+             so it cannot verify the cache token."
+        );
+        return refuse(profile, surface, Refusal::KeySetUnavailable, &message);
+    }
+    tracing::info!(reason = %err, "refused cache token");
     refuse(
-        config.service_profile,
+        profile,
         surface,
         Refusal::SignInRequired,
-        &message,
+        "A valid cache token is required.",
     )
+}
+
+/// `url` as it may be shown to any caller: without user name, password,
+/// query or fragment, any of which may carry a credential. The 503 for
+/// an unavailable key set is answered before the token's signature is
+/// checked, so it must not reveal more than scheme, host, port and path.
+fn redacted_address(url: &url::Url) -> String {
+    let mut shown = url.clone();
+    // Both fail only for URLs that cannot carry userinfo at all
+    // (`cannot-be-a-base` or host-less), which then have none to strip.
+    let _ = shown.set_username("");
+    let _ = shown.set_password(None);
+    shown.set_query(None);
+    shown.set_fragment(None);
+    shown.to_string()
 }
 
 /// `std::sync::Once` plus a probe counter the tests read to assert the
@@ -247,3 +281,25 @@ fn skip_warning_count() -> usize {
 #[cfg(test)]
 #[path = "middleware_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod redaction_tests {
+    use super::redacted_address;
+
+    #[test]
+    fn userinfo_query_and_fragment_are_dropped() {
+        let url = "https://svc:s3cret@forge.internal:8443/jwks?token=abc#k"
+            .parse()
+            .unwrap();
+        assert_eq!(redacted_address(&url), "https://forge.internal:8443/jwks");
+    }
+
+    #[test]
+    fn a_plain_address_is_unchanged() {
+        let url = "https://forge.example/api/v1/actions/cache/jwks"
+            .parse()
+            .unwrap();
+        assert_eq!(redacted_address(&url), url.as_str());
+    }
+}

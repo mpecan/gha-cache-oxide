@@ -40,11 +40,13 @@ fn task_token(task_id: &str) -> String {
     )
 }
 
+/// Finalizes `key` with the `size_bytes` of one [`Server::put`] block
+/// (the five bytes "chunk").
 async fn finalize(srv: &Server, token: &str, key: &str) -> reqwest::Response {
     srv.twirp(
         "FinalizeCacheEntryUpload",
         Some(token),
-        &json!({"key": key, "version": "v1"}).to_string(),
+        &json!({"key": key, "version": "v1", "size_bytes": "5"}).to_string(),
     )
     .await
 }
@@ -396,6 +398,61 @@ async fn github_profile_does_not_check_size_bytes() {
     let upload = srv.reserve(&token, "github-size").await;
     assert_eq!(srv.put(&upload).await.status(), StatusCode::CREATED);
     let resp = finalize_sized(&srv, &token, "github-size", json!("10")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// A finalize that does not say its size is refused, the upload left
+/// as it was (Eventemper maintainer answer Q2).
+#[tokio::test]
+async fn finalize_without_size_bytes_is_malformed() {
+    let srv = serve(ServiceProfile::Eventemper).await;
+    let token = write_token();
+    let upload = srv.reserve(&token, "no-size").await;
+    assert_eq!(srv.put(&upload).await.status(), StatusCode::CREATED);
+    for body in [
+        json!({"key": "no-size", "version": "v1"}),
+        json!({"key": "no-size", "version": "v1", "size_bytes": null}),
+    ] {
+        let resp = srv
+            .twirp("FinalizeCacheEntryUpload", Some(&token), &body.to_string())
+            .await;
+        assert_twirp(
+            resp,
+            StatusCode::BAD_REQUEST,
+            "malformed",
+            "request.malformed",
+        )
+        .await;
+    }
+    assert!(
+        srv.db
+            .find_upload_by_transfer_token(address_id(&upload))
+            .await
+            .unwrap()
+            .is_some(),
+        "the refused finalize left the upload in place"
+    );
+    assert_eq!(
+        finalize(&srv, &token, "no-size").await.status(),
+        StatusCode::OK
+    );
+}
+
+/// The `github` profile keeps upstream's rule: a finalize without
+/// `size_bytes` commits.
+#[tokio::test]
+async fn github_profile_finalizes_without_size_bytes() {
+    let srv = serve(ServiceProfile::Github).await;
+    let token = write_token();
+    let upload = srv.reserve(&token, "github-no-size").await;
+    assert_eq!(srv.put(&upload).await.status(), StatusCode::CREATED);
+    let resp = srv
+        .twirp(
+            "FinalizeCacheEntryUpload",
+            Some(&token),
+            &json!({"key": "github-no-size", "version": "v1"}).to_string(),
+        )
+        .await;
     assert_eq!(resp.status(), StatusCode::OK);
 }
 

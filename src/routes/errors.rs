@@ -3,7 +3,7 @@
 //! Two families:
 //!
 //! - [`refuse`]: the one entry point for refusals (401, 403, 404, 400,
-//!   409) on the twirp, first-version and transfer paths. The body
+//!   409, and the `eventemper` profile's 503 for an unreachable key set) on the twirp, first-version and transfer paths. The body
 //!   depends on the service profile: upstream's h3 `createError` shapes
 //!   in the `github` profile (`{statusCode, message}`, or
 //!   `{statusCode, statusMessage}` for a twirp body that does not
@@ -106,6 +106,10 @@ pub enum Refusal {
     UploadInProgress,
     /// 403: a save by a token with no write scope.
     ScopeReadOnly,
+    /// 503: the forge's key set could not be fetched (unreachable,
+    /// non-2xx, unparseable), so no cache token can be verified.
+    /// Answered by the `eventemper` profile only.
+    KeySetUnavailable,
 }
 
 impl Refusal {
@@ -118,6 +122,7 @@ impl Refusal {
             Self::UploadIncomplete => "actions.cache_upload_incomplete",
             Self::UploadInProgress => "actions.cache_upload_in_progress",
             Self::ScopeReadOnly => "actions.cache_scope_read_only",
+            Self::KeySetUnavailable => "actions.cache_key_set_unavailable",
         }
     }
 
@@ -128,6 +133,7 @@ impl Refusal {
             Self::Malformed | Self::UploadIncomplete => StatusCode::BAD_REQUEST,
             Self::UploadInProgress => StatusCode::CONFLICT,
             Self::ScopeReadOnly => StatusCode::FORBIDDEN,
+            Self::KeySetUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -141,6 +147,7 @@ impl Refusal {
             Self::UploadIncomplete => "invalid_argument",
             Self::UploadInProgress => "already_exists",
             Self::ScopeReadOnly => "permission_denied",
+            Self::KeySetUnavailable => "unavailable",
         }
     }
 }
@@ -204,13 +211,14 @@ pub fn refuse(
 mod tests {
     use super::*;
 
-    const ALL: [Refusal; 6] = [
+    const ALL: [Refusal; 7] = [
         Refusal::SignInRequired,
         Refusal::NotFound,
         Refusal::Malformed,
         Refusal::UploadIncomplete,
         Refusal::UploadInProgress,
         Refusal::ScopeReadOnly,
+        Refusal::KeySetUnavailable,
     ];
 
     async fn body_of(resp: Response) -> serde_json::Value {
@@ -235,6 +243,7 @@ mod tests {
                 ("actions.cache_upload_incomplete", 400),
                 ("actions.cache_upload_in_progress", 409),
                 ("actions.cache_scope_read_only", 403),
+                ("actions.cache_key_set_unavailable", 503),
             ]
         );
     }

@@ -325,7 +325,7 @@ async fn save_and_restore_v2(srv: &Split) {
         .twirp(
             "FinalizeCacheEntryUpload",
             &token,
-            &json!({"key": "split", "version": "v1"}),
+            &json!({"key": "split", "version": "v1", "size_bytes": "13"}),
         )
         .await;
     assert_eq!(done["ok"], true, "{done}");

@@ -52,10 +52,20 @@ pub const DEFAULT_REFETCH_INTERVAL: Duration = Duration::from_secs(10);
 pub struct JwksCache {
     fetcher: Arc<dyn JwksFetcher>,
     keys: Mutex<HashMap<String, DecodingKey>>,
-    /// When the key set was last fetched (attempts that failed
-    /// included). Held across a fetch, so concurrent misses share one.
-    last_fetch: Mutex<Option<Instant>>,
+    /// The last fetch of the key set (attempts that failed included).
+    /// Held across a fetch, so concurrent misses share one.
+    last_fetch: Mutex<Option<LastFetch>>,
     refetch_interval: Duration,
+}
+
+/// When the key set was last fetched, and why that fetch failed, if it
+/// did. A miss within the refetch interval answers from this: an
+/// unknown `kid` after a fetch that worked, the same failure again
+/// after one that did not, so the service keeps reporting the key set
+/// as unreachable rather than the token as bad.
+struct LastFetch {
+    at: Instant,
+    error: Option<String>,
 }
 
 impl JwksCache {
@@ -88,10 +98,13 @@ impl JwksCache {
     /// Returns [`AuthError::UnknownKey`] if `kid` is still absent.
     ///
     /// # Errors
-    /// Propagates [`AuthError::JwksFetch`] from the underlying fetcher
-    /// or the base64/RSA-component decode of the returned key material,
-    /// logged at warn so an unreachable key set is told apart from bad
-    /// tokens.
+    /// [`AuthError::JwksFetch`] when the key set cannot be had: the
+    /// underlying fetcher failed, or the base64/RSA-component decode of
+    /// the returned key material did (logged at warn, so an unreachable
+    /// key set is told apart from bad tokens). A miss within the
+    /// refetch interval of a failed fetch answers that failure again,
+    /// without fetching. [`AuthError::UnknownKey`] when a key set was
+    /// had and does not hold `kid`.
     pub async fn get(&self, kid: &str) -> Result<DecodingKey, AuthError> {
         if let Some(k) = self.cached(kid).await {
             return Ok(k);
@@ -101,15 +114,28 @@ impl JwksCache {
         if let Some(k) = self.cached(kid).await {
             return Ok(k);
         }
-        if last_fetch.is_some_and(|t| t.elapsed() < self.refetch_interval) {
+        if let Some(last) = last_fetch
+            .as_ref()
+            .filter(|l| l.at.elapsed() < self.refetch_interval)
+        {
             tracing::debug!(
                 kid,
                 "unknown kid within the JWKS refetch interval; not fetching"
             );
-            return Err(AuthError::UnknownKey(kid.to_string()));
+            return Err(last.error.clone().map_or_else(
+                || AuthError::UnknownKey(kid.to_string()),
+                AuthError::JwksFetch,
+            ));
         }
-        *last_fetch = Some(Instant::now());
+        let at = Instant::now();
         let fetched = self.fetch_into_cache().await;
+        *last_fetch = Some(LastFetch {
+            at,
+            error: fetched.as_ref().err().map(|e| match e {
+                AuthError::JwksFetch(reason) => reason.clone(),
+                other => other.to_string(),
+            }),
+        });
         drop(last_fetch);
         if let Err(e) = &fetched {
             tracing::warn!(error = %e, "fetching the JWKS key set failed");
@@ -162,6 +188,12 @@ static GITHUB_DEFAULT_URL: LazyLock<Url> = LazyLock::new(|| {
 /// Redirects the JWKS fetch follows, as reqwest's default policy does.
 const MAX_REDIRECTS: usize = 10;
 
+/// How long a JWKS fetch waits for the TCP (and TLS) connection.
+const JWKS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a whole JWKS fetch may take, connection included.
+const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl HttpJwksFetcher {
     /// Builds a fetcher for the GitHub Actions default issuer URL.
     ///
@@ -180,10 +212,25 @@ impl HttpJwksFetcher {
     /// other scheme: the key set is the only trust anchor for tokens,
     /// so it is never fetched over a downgraded connection.
     ///
+    /// A fetch gives up after 5 s without a connection and after 10 s
+    /// in all, so a key set whose host drops packets is reported
+    /// unavailable (a failed fetch) in seconds rather than after the
+    /// OS's TCP timeout, and the lookups queued behind the fetch are not
+    /// held for minutes.
+    ///
     /// # Errors
     /// [`AuthError::JwksFetch`] if the HTTP client cannot be built
     /// (e.g. the TLS backend fails to initialise).
     pub fn new(url: Url) -> Result<Self, AuthError> {
+        Self::with_timeouts(url, JWKS_CONNECT_TIMEOUT, JWKS_FETCH_TIMEOUT)
+    }
+
+    /// As [`Self::new`], with the given connect and whole-fetch
+    /// timeouts.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn with_timeouts(url: Url, connect: Duration, total: Duration) -> Result<Self, AuthError> {
         let policy = reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() > MAX_REDIRECTS {
                 attempt.error("too many redirects")
@@ -195,6 +242,8 @@ impl HttpJwksFetcher {
         });
         let client = reqwest::Client::builder()
             .redirect(policy)
+            .connect_timeout(connect)
+            .timeout(total)
             .build()
             .map_err(|e| AuthError::JwksFetch(e.to_string()))?;
         Ok(Self { url, client })
@@ -227,271 +276,5 @@ impl JwksFetcher for HttpJwksFetcher {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// Fetcher that returns a canned entry list and counts fetch calls.
-    struct TestFetcher {
-        entries: Vec<JwkEntry>,
-        calls: AtomicUsize,
-    }
-
-    impl TestFetcher {
-        fn new(entries: Vec<JwkEntry>) -> Arc<Self> {
-            Arc::new(Self {
-                entries,
-                calls: AtomicUsize::new(0),
-            })
-        }
-
-        fn calls(&self) -> usize {
-            self.calls.load(Ordering::SeqCst)
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl JwksFetcher for TestFetcher {
-        async fn fetch(&self) -> Result<Vec<JwkEntry>, AuthError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(self.entries.clone())
-        }
-    }
-
-    // A small pre-built set of RSA components (not a real key — values
-    // are just valid base64url that round-trips through
-    // `DecodingKey::from_rsa_components`). Sourced from a discarded
-    // test RSA public key; trimmed to smallest valid shape.
-    fn fake_entry(kid: &str) -> JwkEntry {
-        JwkEntry {
-            kid: kid.to_string(),
-            // 2048-bit modulus captured from a throwaway RSA keypair —
-            // not tied to any signing key; just needs to be valid base64url.
-            n: "sXchDaQebHnPiGvyDOAT4saGEUetSyo9MKLOoWFsueri23bOdgWp4Dy1WlUzewbgBHod5pcM9H95GQRV3JDXboIRROSBigeC5yjU1hGzHHyXss8UDprecbAYxknTcQkhslANGRUZmdTOQ5ZTsSSfIClnYZOHcD_F6q_C9_vB5qfdSwDJkqL7MFKj82NyD8tqNVLUhIDBfZhdJ_HPL0xZT1c3zB_MibHEhzc7mWBlrlfg12PGY0aStYk7qlKm9ydt1f4MsGUGoTrFTYa9ZSwdvwKs0oGWhkafXC6iT2oxcUH9P-z1rUK-Bv17IslFp9JjsWVbWDdnwxTBwR0CNKJDFpw".to_string(),
-            e: "AQAB".to_string(),
-        }
-    }
-
-    #[tokio::test]
-    async fn get_fetches_on_miss_and_caches_on_hit() {
-        let fetcher = TestFetcher::new(vec![fake_entry("A")]);
-        let cache = JwksCache::new(fetcher.clone());
-
-        cache.get("A").await.unwrap();
-        assert_eq!(fetcher.calls(), 1);
-
-        cache.get("A").await.unwrap();
-        assert_eq!(fetcher.calls(), 1, "second lookup should hit cache");
-    }
-
-    #[tokio::test]
-    async fn get_refetches_on_kid_miss() {
-        let fetcher = TestFetcher::new(vec![fake_entry("A")]);
-        let cache = JwksCache::with_refetch_interval(fetcher.clone(), Duration::ZERO);
-
-        cache.get("A").await.unwrap();
-        assert_eq!(fetcher.calls(), 1);
-
-        // Different kid — must trigger a second fetch. Fetcher still
-        // returns only "A" so the call returns UnknownKey, but the
-        // fetch count proves the cache did attempt a refresh.
-        match cache.get("B").await {
-            Err(AuthError::UnknownKey(ref k)) if k == "B" => {}
-            Err(other) => panic!("expected UnknownKey(B), got {other:?}"),
-            Ok(_) => panic!("expected Err, got Ok"),
-        }
-        assert_eq!(fetcher.calls(), 2);
-    }
-
-    #[tokio::test]
-    async fn get_returns_unknown_after_fetch_without_match() {
-        let fetcher = TestFetcher::new(vec![fake_entry("A")]);
-        let cache = JwksCache::new(fetcher);
-        match cache.get("missing").await {
-            Err(AuthError::UnknownKey(ref k)) if k == "missing" => {}
-            Err(other) => panic!("expected UnknownKey(missing), got {other:?}"),
-            Ok(_) => panic!("expected Err, got Ok"),
-        }
-    }
-
-    #[tokio::test]
-    async fn github_default_url_parses() {
-        // Touch the LazyLock to ensure the URL literal parses — if the
-        // constant is ever edited to something malformed we want a
-        // loud failure at this test's first-access, not at startup.
-        let fetcher = HttpJwksFetcher::github_default().unwrap();
-        assert!(
-            fetcher
-                .url
-                .as_str()
-                .starts_with("https://token.actions.githubusercontent.com/")
-        );
-    }
-
-    // -----------------------------------------------------------------
-    // HttpJwksFetcher tests — cover the happy path plus the error
-    // branches inside `HttpJwksFetcher::fetch`.
-    // -----------------------------------------------------------------
-
-    #[tokio::test]
-    async fn http_fetcher_parses_valid_jwks() {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/.well-known/jwks"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "keys": [
-                        {"kid": "A", "n": "bogus-modulus", "e": "AQAB", "kty": "RSA", "alg": "RS256"}
-                    ]
-                })),
-            )
-            .mount(&server)
-            .await;
-        let url = format!("{}/.well-known/jwks", server.uri())
-            .parse()
-            .unwrap();
-        let fetcher = HttpJwksFetcher::new(url).unwrap();
-        let keys = fetcher.fetch().await.unwrap();
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].kid, "A");
-        assert_eq!(keys[0].e, "AQAB");
-    }
-
-    #[tokio::test]
-    async fn http_fetcher_surfaces_non_2xx_as_jwks_fetch_error() {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .respond_with(wiremock::ResponseTemplate::new(500))
-            .mount(&server)
-            .await;
-        let url = format!("{}/.well-known/jwks", server.uri())
-            .parse()
-            .unwrap();
-        let fetcher = HttpJwksFetcher::new(url).unwrap();
-        match fetcher.fetch().await {
-            Err(AuthError::JwksFetch(msg)) => assert!(
-                msg.contains("500") || msg.to_lowercase().contains("server"),
-                "expected 500/server marker in error, got: {msg}"
-            ),
-            Err(other) => panic!("expected JwksFetch, got {other:?}"),
-            Ok(keys) => panic!("expected Err, got Ok({keys:?})"),
-        }
-    }
-
-    #[tokio::test]
-    async fn http_fetcher_surfaces_malformed_json_as_jwks_fetch_error() {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_string("not a json document")
-                    .insert_header("content-type", "application/json"),
-            )
-            .mount(&server)
-            .await;
-        let url = format!("{}/.well-known/jwks", server.uri())
-            .parse()
-            .unwrap();
-        let fetcher = HttpJwksFetcher::new(url).unwrap();
-        match fetcher.fetch().await {
-            Err(AuthError::JwksFetch(_)) => {}
-            Err(other) => panic!("expected JwksFetch, got {other:?}"),
-            Ok(keys) => panic!("expected Err, got Ok({keys:?})"),
-        }
-    }
-
-    #[test]
-    fn scheme_downgrade_is_detected_only_after_https() {
-        let https: Url = "https://forge.example/jwks".parse().unwrap();
-        let http: Url = "http://forge.example/jwks".parse().unwrap();
-        assert!(is_scheme_downgrade(std::slice::from_ref(&https), &http));
-        assert!(is_scheme_downgrade(&[http.clone(), https.clone()], &http));
-        assert!(!is_scheme_downgrade(std::slice::from_ref(&https), &https));
-        assert!(!is_scheme_downgrade(std::slice::from_ref(&http), &http));
-        assert!(!is_scheme_downgrade(std::slice::from_ref(&http), &https));
-    }
-
-    #[tokio::test]
-    async fn http_fetcher_follows_same_scheme_redirect() {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::path("/old"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(302)
-                    .insert_header("location", format!("{}/new", server.uri())),
-            )
-            .mount(&server)
-            .await;
-        wiremock::Mock::given(wiremock::matchers::path("/new"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(
-                    serde_json::json!({"keys": [{"kid": "B", "n": "m", "e": "AQAB"}]}),
-                ),
-            )
-            .mount(&server)
-            .await;
-        let url = format!("{}/old", server.uri()).parse().unwrap();
-        let keys = HttpJwksFetcher::new(url).unwrap().fetch().await.unwrap();
-        assert_eq!(keys[0].kid, "B");
-    }
-
-    #[tokio::test]
-    async fn concurrent_misses_share_one_fetch() {
-        let fetcher = TestFetcher::new(vec![fake_entry("A")]);
-        let cache = Arc::new(JwksCache::new(fetcher.clone()));
-        let c1 = cache.clone();
-        let c2 = cache.clone();
-        let (r1, r2) = tokio::join!(async move { c1.get("A").await }, async move {
-            c2.get("A").await
-        });
-        assert!(r1.is_ok());
-        assert!(r2.is_ok());
-        assert_eq!(fetcher.calls(), 1);
-    }
-
-    /// Tokens naming made-up `kid`s do not each cost a fetch.
-    #[tokio::test]
-    async fn unknown_kids_within_the_interval_do_not_refetch() {
-        let fetcher = TestFetcher::new(vec![fake_entry("A")]);
-        let cache = JwksCache::with_refetch_interval(fetcher.clone(), Duration::from_millis(200));
-        cache.get("A").await.unwrap();
-        for kid in ["x", "y", "z"] {
-            assert!(matches!(
-                cache.get(kid).await,
-                Err(AuthError::UnknownKey(_))
-            ));
-        }
-        assert_eq!(fetcher.calls(), 1, "no refetch inside the interval");
-        cache.get("A").await.unwrap();
-
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        assert!(matches!(
-            cache.get("x").await,
-            Err(AuthError::UnknownKey(_))
-        ));
-        assert_eq!(fetcher.calls(), 2, "refetched once the interval passed");
-    }
-
-    struct FailingFetcher(AtomicUsize);
-
-    #[async_trait::async_trait]
-    impl JwksFetcher for FailingFetcher {
-        async fn fetch(&self) -> Result<Vec<JwkEntry>, AuthError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Err(AuthError::JwksFetch("down".into()))
-        }
-    }
-
-    /// An unreachable key set is reported as such, then not hammered.
-    #[tokio::test]
-    async fn a_failed_fetch_is_reported_and_also_rate_limited() {
-        let fetcher = Arc::new(FailingFetcher(AtomicUsize::new(0)));
-        let cache = JwksCache::new(fetcher.clone());
-        assert!(matches!(cache.get("A").await, Err(AuthError::JwksFetch(_))));
-        assert!(matches!(
-            cache.get("A").await,
-            Err(AuthError::UnknownKey(_))
-        ));
-        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
-    }
-}
+#[path = "jwks_tests.rs"]
+mod tests;

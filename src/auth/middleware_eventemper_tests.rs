@@ -212,7 +212,16 @@ async fn not_before_in_future_is_refused() {
 #[tokio::test]
 async fn missing_or_malformed_task_id_is_refused() {
     assert_refused(without(cache_claims(), "task_id"), "no task_id").await;
-    for bad in [json!(""), json!("12a"), json!("-5"), json!(" 7"), json!(7)] {
+    for bad in [
+        json!(""),
+        json!("12a"),
+        json!("-5"),
+        json!(" 7"),
+        json!(7),
+        json!("0"),
+        json!("+1"),
+        json!("9223372036854775808"),
+    ] {
         let claims = with(cache_claims(), "task_id", bad.clone());
         assert_refused(claims, &format!("task_id {bad}")).await;
     }
@@ -220,8 +229,10 @@ async fn missing_or_malformed_task_id_is_refused() {
 
 #[tokio::test]
 async fn non_decimal_repository_id_is_refused() {
-    let claims = with(cache_claims(), "repository_id", json!("repo-42"));
-    assert_refused(claims, "repository_id").await;
+    for bad in ["repo-42", "0", "-1", "+1", "9223372036854775808"] {
+        let claims = with(cache_claims(), "repository_id", json!(bad));
+        assert_refused(claims, &format!("repository_id {bad}")).await;
+    }
 }
 
 #[tokio::test]

@@ -43,7 +43,7 @@ async fn save(srv: &Server, token: &str, key: &str, archive: &str) {
         .twirp(
             "FinalizeCacheEntryUpload",
             Some(token),
-            &json!({"key": key, "version": "v1"}).to_string(),
+            &json!({"key": key, "version": "v1", "size_bytes": archive.len()}).to_string(),
         )
         .await;
     assert_eq!(resp.status(), StatusCode::OK);

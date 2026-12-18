@@ -62,9 +62,24 @@ Optional knobs with defaults: `PORT` (3000), `TRANSFER_PORT` and `TLS_CERT_FILE`
 
 In the `eventemper` profile every protocol call's token is verified
 (RS256 by `kid`; `iss`, `aud`, `exp` and `nbf` must all be present and
-valid) and must carry `ac`, `repository_id` and `task_id` (decimal
-text). Anything else, including the job's own runtime token, is
-refused `401` with the stable code `access.sign_in_required`. On twirp
+valid) and must carry `ac`, `repository_id` and `task_id`, the two ids
+as positive decimal text fitting a signed 64-bit integer (ASCII digits
+only: `0`, a sign, whitespace and an overflow are refused). Anything
+else, including the job's own runtime token and a token whose `kid`
+the fetched key set does not hold, is refused `401` with the stable
+code `access.sign_in_required`. When the key set at `TOKEN_JWKS_URL`
+cannot be fetched (unreachable, no connection within 5 seconds or no
+whole answer within 10, a non-2xx answer, a body that is not a key
+set), the call is answered `503` with
+`actions.cache_key_set_unavailable` (twirp `code` `unavailable`), the
+sentence naming the key set's address without its user name,
+password, query or fragment (the `503` goes to any caller, before the
+token's signature is checked, and the warning logged with it names
+it the same way): no token can be verified until the forge answers.
+The key set is fetched at most once per 10 seconds;
+within that time of a failed fetch, a token whose `kid` is not cached
+gets the same `503` without another fetch, and the first call after it
+fetches again. On twirp
 paths the refusal body keeps twirp's `{"code", "msg"}` and adds
 `"error_code": "<stable code>"`; elsewhere it is
 `{"code": "<stable code>", "message": "..."}`. The profile also
@@ -99,7 +114,14 @@ credential, so each names an id with at least 122 random bits.
 not the numeric upload id (about 33 bits, which the `github` profile
 keeps, as upstream); a numeric id answers `404` `access.not_found`. An
 upload address stops working once its upload is finalised and once it
-is `UPLOAD_TTL_SECONDS` old, the block-list commit included. Every
+is `UPLOAD_TTL_SECONDS` old, the block-list commit included; an upload
+past that age is abandoned, and its finalize
+(`FinalizeCacheEntryUpload`, or the first version's
+`POST caches/<cacheId>`) is `404` `access.not_found`, as for an upload
+that never existed. `FinalizeCacheEntryUpload` must carry `size_bytes`
+(a decimal string or a number): without it, or with `null`, it is `400`
+`request.malformed`, and blocks that do not add up to it are `400`
+`actions.cache_upload_incomplete`. Every
 upload is bound to the reserving token's `task_id`: another task, a
 matrix sibling of the same repository and scope included, cannot
 finalise it (`404` `access.not_found`). `signed_download_url` names
@@ -120,7 +142,7 @@ other when the version hash agrees.
 | `GET cache?keys=<k1,k2,...>&version=<v>` | `200 {cacheKey, scope, archiveLocation, creationTime}` (RFC 3339), or `204` on a miss |
 | `POST caches {key, version, cacheSize?}` | `201 {cacheId}`; `409` `actions.cache_upload_in_progress` while that key and version is uploading in the write scope |
 | `PATCH caches/<cacheId>`, `Content-Range: bytes <first>-<last>/*` | `204`; chunks in any order, one sent again at an offset replaces it; an unreadable range, or one past `cacheSize`, is `400` `request.malformed` |
-| `POST caches/<cacheId> {size}` | `204`; chunks that do not tile `0..size` are `400` `actions.cache_upload_incomplete` |
+| `POST caches/<cacheId> {size}` | `204`; a body without a non-negative integer `size` is `400` `request.malformed`; chunks that do not tile `0..size` are `400` `actions.cache_upload_incomplete` |
 
 `cacheId` is a positive integer answering only the task that reserved
 it; another task's, an unknown, a committed and an expired
@@ -133,9 +155,10 @@ Stable refusal codes of the `eventemper` profile:
 
 | Code | Status | Twirp `code` | When |
 |---|---|---|---|
-| `access.sign_in_required` | 401 | `unauthenticated` | no cache token, or one that fails verification |
-| `access.not_found` | 404 | `not_found` | no such upload, entry or path |
-| `request.malformed` | 400 | `malformed` | a body, query, block id or `Content-Range` the call cannot read |
+| `access.sign_in_required` | 401 | `unauthenticated` | no cache token, or one that fails verification against the key set |
+| `actions.cache_key_set_unavailable` | 503 | `unavailable` | the forge's key set (`TOKEN_JWKS_URL`) cannot be fetched |
+| `access.not_found` | 404 | `not_found` | no such upload, entry or path; an upload past `UPLOAD_TTL_SECONDS` |
+| `request.malformed` | 400 | `malformed` | a body, query, block id or `Content-Range` the call cannot read; a finalize without `size_bytes` / `size` |
 | `actions.cache_upload_incomplete` | 400 | `invalid_argument` | finalize of an upload whose blocks or chunks are missing |
 | `actions.cache_upload_in_progress` | 409 | `already_exists` | first-version reservation while that key is uploading |
 | `actions.cache_scope_read_only` | 403 | `permission_denied` | a save by a token with no scope of permission 3 |
@@ -144,8 +167,10 @@ A wrong HTTP method on a served path, or an unknown twirp method,
 answers `404` with `access.not_found` too (twirp body under `/twirp`),
 not a bare `405`.
 
-Internal failures (500, 503) keep the `{"statusCode", "message"}` body
-in both profiles. The `github` profile's refusal bodies are upstream's,
+Internal failures (500, and every 503 but the key-set outage above)
+keep the `{"statusCode", "message"}` body in both profiles. In the
+`github` profile an unfetchable key set stays a `401` whose message
+names the fetch error, as before. The `github` profile's refusal bodies are upstream's,
 unchanged.
 
 ### Listeners and TLS

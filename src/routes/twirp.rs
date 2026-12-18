@@ -108,13 +108,25 @@ struct FinalizeBody {
 }
 
 /// The size the finalize must make (`eventemper`, spec `V2Calls`);
-/// unreadable is `request.malformed`. `github` checks none.
+/// absent (or `null`) and unreadable are both `request.malformed`.
+/// `github` checks none.
 fn expected_size(profile: ServiceProfile, body: &FinalizeBody) -> Result<Option<u64>, Response> {
     if profile != ServiceProfile::Eventemper {
         return Ok(None);
     }
-    declared_size(body.size_bytes.as_ref())
-        .map_err(|()| refuse_twirp(profile, Refusal::Malformed, "size_bytes is not an int64"))
+    match declared_size(body.size_bytes.as_ref()) {
+        Ok(Some(size)) => Ok(Some(size)),
+        Ok(None) => Err(refuse_twirp(
+            profile,
+            Refusal::Malformed,
+            "size_bytes is required",
+        )),
+        Err(()) => Err(refuse_twirp(
+            profile,
+            Refusal::Malformed,
+            "size_bytes is not an int64",
+        )),
+    }
 }
 
 /// `size_bytes`, a protobuf `int64`: a decimal string (protobuf JSON)

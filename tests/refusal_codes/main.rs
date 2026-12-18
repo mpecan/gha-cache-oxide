@@ -12,6 +12,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
+#[allow(dead_code)]
 mod harness;
 
 use harness::{

@@ -340,7 +340,13 @@ async fn unreadable_bodies_and_queries_are_malformed() {
         assert_rest(resp, StatusCode::BAD_REQUEST, "request.malformed").await;
     }
     let id = reserve(&srv, &token, "body", None).await;
-    for body in ["", "{}", r#"{"size":-1}"#, r#"{"size":"3"}"#] {
+    for body in [
+        "",
+        "{}",
+        r#"{"size":null}"#,
+        r#"{"size":-1}"#,
+        r#"{"size":"3"}"#,
+    ] {
         let resp = v1(&srv, Method::POST, &format!("caches/{id}"), Some(&token))
             .body(body)
             .send()

@@ -64,13 +64,13 @@ pub enum AuthError {
     #[error("Token does not contain repository id")]
     MissingRepoId,
 
-    #[error("Token repository id is not decimal text")]
+    #[error("Token repository id is not a positive decimal integer")]
     InvalidRepoId,
 
     #[error("Token does not contain task id")]
     MissingTaskId,
 
-    #[error("Token task id is not decimal text")]
+    #[error("Token task id is not a positive decimal integer")]
     InvalidTaskId,
 
     #[error("JWKS backend error: {0}")]
