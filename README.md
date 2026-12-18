@@ -105,14 +105,35 @@ saving again keeps the entry's id, so an address handed out earlier
 serves the replacement archive, and it stops working once the entry is
 removed.
 
+The `eventemper` profile also serves the protocol's first version under
+`/_apis/artifactcache/` (what `@actions/cache` speaks against any host
+but GitHub's), with no runner secret: every call carries the same cache
+token, and `ac` and `task_id` apply as in the second version. One store
+answers both versions, so an entry either version saved is found by the
+other when the version hash agrees.
+
+| Call | Answer |
+|---|---|
+| `GET cache?keys=<k1,k2,...>&version=<v>` | `200 {cacheKey, scope, archiveLocation, creationTime}` (RFC 3339), or `204` on a miss |
+| `POST caches {key, version, cacheSize?}` | `201 {cacheId}`; `409` `actions.cache_upload_in_progress` while that key and version is uploading in the write scope |
+| `PATCH caches/<cacheId>`, `Content-Range: bytes <first>-<last>/*` | `204`; chunks in any order, one sent again at an offset replaces it; an unreadable range, or one past `cacheSize`, is `400` `request.malformed` |
+| `POST caches/<cacheId> {size}` | `204`; chunks that do not tile `0..size` are `400` `actions.cache_upload_incomplete` |
+
+`cacheId` is a positive integer answering only the task that reserved
+it; another task's, an unknown, a committed and an expired
+(`UPLOAD_TTL_SECONDS`) id are `404` `access.not_found`.
+`archiveLocation` is the same no-credential `/download/<entry id>`
+address `signed_download_url` names. The `Accept` header's API version
+is ignored.
+
 Stable refusal codes of the `eventemper` profile:
 
 | Code | Status | Twirp `code` | When |
 |---|---|---|---|
 | `access.sign_in_required` | 401 | `unauthenticated` | no cache token, or one that fails verification |
 | `access.not_found` | 404 | `not_found` | no such upload, entry or path |
-| `request.malformed` | 400 | `malformed` | a body, query or block id the call cannot read |
-| `actions.cache_upload_incomplete` | 400 | `invalid_argument` | finalize of an upload whose blocks are missing |
+| `request.malformed` | 400 | `malformed` | a body, query, block id or `Content-Range` the call cannot read |
+| `actions.cache_upload_incomplete` | 400 | `invalid_argument` | finalize of an upload whose blocks or chunks are missing |
 | `actions.cache_upload_in_progress` | 409 | `already_exists` | first-version reservation while that key is uploading |
 | `actions.cache_scope_read_only` | 403 | `permission_denied` | a save by a token with no scope of permission 3 |
 

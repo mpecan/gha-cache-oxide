@@ -222,6 +222,7 @@ mod tests {
             folder_name: "fldr-up",
             created_at_ms: 0,
             task_id: None,
+            cache_size: None,
         })
         .await
         .unwrap();

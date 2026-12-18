@@ -14,7 +14,9 @@ use serde_json::json;
 use super::auth::ForgejoRun;
 use super::support::{counted, internal, isolation_mismatch, not_reserved, parse_content_range};
 use super::{BASE_PATH, json_empty, json_error};
-use crate::cache::chunked::{ChunkedCommitError, chunk_object_name, complete_chunked_upload};
+use crate::cache::chunked::{
+    ChunkedCommit, ChunkedCommitError, chunk_object_name, complete_chunked_upload,
+};
 use crate::cache::{MAX_STORAGE_PROBES, probe_storage_for_entry, purge_broken_entry};
 use crate::db::entities::{
     CacheEntry, CacheEntryCoord, MatchRequest, MatchRules, NewUpload, Upload,
@@ -207,6 +209,7 @@ pub(super) async fn reserve(
         folder_name: &folder,
         created_at_ms: now_ms(),
         task_id: None,
+        cache_size: None,
     };
     match state.db.create_upload(upload).await {
         Ok(u) => Json(json!({ "cacheId": u.id })).into_response(),
@@ -327,8 +330,13 @@ pub(super) async fn commit(
         &*state.db,
         state.storage.as_ref(),
         &upload,
-        expected_size,
-        now_ms(),
+        ChunkedCommit {
+            expected_size,
+            now_ms: now_ms(),
+            // The Forgejo dialect serves the `github` profile, whose
+            // matching keeps each driver's own comparison.
+            case_sensitive: false,
+        },
     )
     .await;
     match result {

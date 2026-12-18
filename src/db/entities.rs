@@ -111,6 +111,12 @@ pub struct Upload {
     /// the `github` profile.
     #[sqlx(rename = "taskId")]
     pub task_id: Option<i64>,
+    /// The archive size a first-version reservation declared
+    /// (`cacheSize`); a chunk reaching past it is refused. `None` when
+    /// the reservation gave none, and for every second-version or
+    /// Forgejo reservation.
+    #[sqlx(rename = "cacheSize")]
+    pub cache_size: Option<i64>,
 }
 
 /// Coordinates identifying a cache entry: `(key, version, scope, repo_id)`.
@@ -143,6 +149,9 @@ pub struct NewUpload<'a> {
     /// The reserving task's `task_id` (`eventemper` profile); `None`
     /// binds the upload to no task (`github` profile, Forgejo dialect).
     pub task_id: Option<i64>,
+    /// The archive size a first-version reservation declared; `None`
+    /// for every other reservation.
+    pub cache_size: Option<i64>,
 }
 
 /// Classifies how a `cache_entries` row was matched.

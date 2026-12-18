@@ -83,7 +83,9 @@ async fn eventemper_profile_does_not_proxy_unmatched_paths() {
             reqwest::Method::POST,
             "/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact",
         ),
-        (reqwest::Method::GET, "/_apis/artifactcache/cache"),
+        // The first version is served here, behind the cache token;
+        // its unserved paths answer the same 404.
+        (reqwest::Method::GET, "/_apis/artifactcache/artifacts/1"),
     ] {
         let resp = client
             .request(method.clone(), format!("{base}{path}"))

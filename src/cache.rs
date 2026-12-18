@@ -10,9 +10,13 @@
 //!   profile's `UPLOAD_TTL_SECONDS` bound on an upload address.
 //! - `probe_storage_for_entry` / `purge_broken_entry` — the
 //!   storage-health probe and FK-cascade purge primitives used by the
-//!   download path's purge-and-retry loop (#72).
+//!   download path's purge-and-retry loop (#72),
+//!   `match_servable_entry`, which both protocol versions share.
 
 pub(crate) mod chunked;
+mod servable;
+
+pub(crate) use servable::match_servable_entry;
 
 use std::time::Duration;
 
@@ -219,7 +223,7 @@ fn upload_expired_at_now(upload: &Upload, upload_ttl: Option<Duration>) -> bool 
 /// gone backs no reservation, and no commit took it (a commit deletes
 /// the row too). A folder-delete failure only leaves files behind, so
 /// it is logged.
-async fn discard_upload(
+pub(crate) async fn discard_upload(
     db: &dyn Db,
     adapter: &dyn StorageAdapter,
     upload: &Upload,

@@ -135,12 +135,22 @@ pub struct CommittedUpload {
     pub location_id: String,
 }
 
+/// How [`complete_chunked_upload`] commits.
+#[derive(Debug, Clone, Copy)]
+pub struct ChunkedCommit {
+    /// The size the client declared on commit; `None` skips the size
+    /// check (act does the same for old clients that don't send one).
+    pub expected_size: Option<u64>,
+    pub now_ms: i64,
+    /// Match the entry the commit replaces by `key` and `scope` byte
+    /// for byte (`eventemper` profile). The Forgejo dialect serves the
+    /// `github` profile, whose matching keeps each driver's own
+    /// comparison, so it passes `false`.
+    pub case_sensitive: bool,
+}
+
 /// Validates the uploaded chunks of `upload`, rewrites them into the
 /// `parts/<i>` layout, and commits the upload as a cache entry.
-///
-/// `expected_size` is the size the client declared on commit; `None`
-/// skips the size check (act does the same for old clients that don't
-/// send one).
 ///
 /// # Errors
 /// Layout failures delete the upload row and its folder before
@@ -150,9 +160,13 @@ pub async fn complete_chunked_upload(
     db: &dyn Db,
     adapter: &dyn StorageAdapter,
     upload: &Upload,
-    expected_size: Option<u64>,
-    now_ms: i64,
+    commit: ChunkedCommit,
 ) -> Result<CommittedUpload, ChunkedCommitError> {
+    let ChunkedCommit {
+        expected_size,
+        now_ms,
+        case_sensitive,
+    } = commit;
     // Refresh `lastPartUploadedAt` so `cleanup:uploads` leaves the
     // upload alone while the (possibly slow, on S3) copies run.
     if !db.touch_upload(upload.id, now_ms).await? {
@@ -173,9 +187,7 @@ pub async fn complete_chunked_upload(
         Err(e) => return Err(discard_upload(db, adapter, upload, e).await),
     };
 
-    if let Err(e) = copy_chunks_to_parts(adapter, &upload.folder_name, &chunks).await {
-        return Err(storage_or_gone(db, upload, e).await);
-    }
+    copy_and_check(db, adapter, upload, &chunks, total).await?;
 
     let coord = CacheEntryCoord {
         key: &upload.key,
@@ -183,13 +195,11 @@ pub async fn complete_chunked_upload(
         scope: &upload.scope,
         repo_id: &upload.repo_id,
     };
-    // The Forgejo dialect serves the `github` profile, whose matching
-    // keeps each driver's own comparison.
     let spec = CommitSpec {
         coord,
         part_count,
         now_ms,
-        case_sensitive: false,
+        case_sensitive,
         require_settled: false,
     };
     let outcome = commit_upload_tx(db, upload, spec).await?;
@@ -214,6 +224,62 @@ pub async fn complete_chunked_upload(
     Ok(CommittedUpload {
         size: total,
         location_id,
+    })
+}
+
+/// Copies the validated `chunks` into `parts/<i>` and checks the copies.
+/// A chunk sent again while the commit ran may have been copied in place
+/// of the one validated; such an upload is discarded rather than
+/// committed with bytes nobody checked.
+async fn copy_and_check(
+    db: &dyn Db,
+    adapter: &dyn StorageAdapter,
+    upload: &Upload,
+    chunks: &[ObjectInfo],
+    total: u64,
+) -> Result<(), ChunkedCommitError> {
+    if let Err(e) = copy_chunks_to_parts(adapter, &upload.folder_name, chunks).await {
+        return Err(storage_or_gone(db, upload, e).await);
+    }
+    let parts = match adapter
+        .list_folder(&format!("{}/parts", upload.folder_name))
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => return Err(storage_or_gone(db, upload, e).await),
+    };
+    match check_copied_parts(chunks, &parts, total) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(discard_upload(db, adapter, upload, e).await),
+    }
+}
+
+/// Checks that `parts/<i>` holds exactly as many bytes as the `i`th
+/// validated chunk, so the archive committed is the one whose layout
+/// was proven. A mismatch is reported as [`ChunkedCommitError::SizeMismatch`]
+/// of the validated `total` against the bytes the parts hold.
+fn check_copied_parts(
+    chunks: &[ObjectInfo],
+    parts: &[ObjectInfo],
+    total: u64,
+) -> Result<(), ChunkedCommitError> {
+    let copied = |i: usize| {
+        let name = i.to_string();
+        parts.iter().find(|p| p.name == name).map(|p| p.size)
+    };
+    let intact = chunks
+        .iter()
+        .enumerate()
+        .all(|(i, c)| copied(i) == Some(c.size));
+    if intact {
+        return Ok(());
+    }
+    let actual = (0..chunks.len())
+        .filter_map(copied)
+        .fold(0_u64, u64::saturating_add);
+    Err(ChunkedCommitError::SizeMismatch {
+        expected: total,
+        actual,
     })
 }
 
@@ -360,6 +426,36 @@ mod tests {
             Err(ChunkedCommitError::SizeMismatch {
                 expected: 11,
                 actual: 10
+            })
+        ));
+    }
+
+    fn part(i: usize, size: u64) -> ObjectInfo {
+        ObjectInfo {
+            name: i.to_string(),
+            size,
+        }
+    }
+
+    #[test]
+    fn copied_parts_must_match_the_validated_chunks() {
+        let chunks = [chunk(0, 4), chunk(4, 2)];
+        // Listing order does not matter.
+        assert!(check_copied_parts(&chunks, &[part(1, 2), part(0, 4)], 6).is_ok());
+        // A chunk replaced between validation and copy.
+        assert!(matches!(
+            check_copied_parts(&chunks, &[part(0, 8), part(1, 2)], 6),
+            Err(ChunkedCommitError::SizeMismatch {
+                expected: 6,
+                actual: 10
+            })
+        ));
+        // A part that never landed.
+        assert!(matches!(
+            check_copied_parts(&chunks, &[part(0, 4)], 6),
+            Err(ChunkedCommitError::SizeMismatch {
+                expected: 6,
+                actual: 4
             })
         ));
     }

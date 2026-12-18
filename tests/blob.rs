@@ -81,6 +81,7 @@ async fn seed_upload(h: &Harness) -> i64 {
         folder_name: &id.to_string(),
         created_at_ms: 0,
         task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();

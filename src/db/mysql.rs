@@ -98,8 +98,9 @@ impl Db for MysqlDb {
     async fn create_upload(&self, u: NewUpload<'_>) -> Result<Upload, sqlx::Error> {
         sqlx::query(
             "INSERT INTO uploads \
-             (id, `key`, version, scope, `repoId`, `createdAt`, `folderName`, `transferToken`, `taskId`) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (id, `key`, version, scope, `repoId`, `createdAt`, `folderName`, `transferToken`, `taskId`, \
+              `cacheSize`) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(u.id)
         .bind(u.coord.key)
@@ -110,6 +111,7 @@ impl Db for MysqlDb {
         .bind(u.folder_name)
         .bind(new_transfer_token())
         .bind(u.task_id)
+        .bind(u.cache_size)
         .execute(&self.pool)
         .await?;
 

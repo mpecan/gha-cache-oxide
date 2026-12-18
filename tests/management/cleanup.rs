@@ -24,6 +24,7 @@ async fn cleanup_trigger_runs_pass_and_returns_report() {
         // createdAt = 0 → unconditionally older than the 90-day cutoff.
         created_at_ms: 0,
         task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();

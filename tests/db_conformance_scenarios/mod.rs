@@ -356,6 +356,7 @@ pub async fn finalize_transaction_full_commit_shape(db: &dyn Db) {
         folder_name: "folder-old",
         created_at_ms: 500,
         task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();

@@ -251,6 +251,7 @@ mod tests {
             started_part_upload_count: 0,
             transfer_token: Some("t".into()),
             task_id: Some(7),
+            cache_size: None,
         }
     }
 

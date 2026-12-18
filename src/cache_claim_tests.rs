@@ -199,6 +199,7 @@ async fn a_live_upload_behind_expired_ones_is_under_way() {
         folder_name: "fresh",
         created_at_ms: crate::db::id::now_ms(),
         task_id: Some(9),
+        cache_size: None,
     };
     fx.db.create_upload(fresh).await.unwrap();
     seed_task_upload(&fx, Some(10), (0, 0, 0)).await;

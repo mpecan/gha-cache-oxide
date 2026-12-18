@@ -83,10 +83,9 @@ pub fn build_app(state: AppState) -> Router {
     let management_rpc = routes::management::rpc::router(state.clone());
     // Forgejo runner v1 cache dialect: mounted only when its shared
     // secret is configured, so v2-only deployments expose nothing new.
-    let forgejo = state
-        .config
-        .forgejo_cache_secret
-        .is_some()
+    // The `eventemper` profile refuses the secret at startup and serves
+    // the same paths on the cache token instead (`routes::cache_v1`).
+    let forgejo = (state.config.forgejo_cache_secret.is_some() && !state.config.is_eventemper())
         .then(|| routes::forgejo::router(state.clone()));
     let mut app = Router::new()
         .route("/health", get(routes::health::handler))
@@ -94,6 +93,12 @@ pub fn build_app(state: AppState) -> Router {
         .nest("/management", management)
         .nest("/management-api/_rpc", management_rpc)
         .merge(blob);
+    if state.config.is_eventemper() {
+        app = app.nest(
+            routes::cache_v1::BASE_PATH,
+            routes::cache_v1::router(state.clone()),
+        );
+    }
     if let Some(forgejo) = forgejo {
         // `/metrics` only exports Forgejo counters today, so it is
         // mounted with the dialect. Unauthenticated, like most scrape

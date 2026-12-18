@@ -1,6 +1,7 @@
 //! HTTP route handlers.
 
 pub mod blob;
+pub mod cache_v1;
 pub(crate) mod errors;
 pub mod forgejo;
 pub mod health;

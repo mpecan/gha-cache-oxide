@@ -135,6 +135,7 @@ async fn strict_save(
         folder_name: &folder,
         created_at_ms: now_ms,
         task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();
@@ -186,6 +187,7 @@ async fn reservation_keeps_case(db: &dyn Db, lower_scope: &str, upper_scope: &st
         folder_name: "folder-pending",
         created_at_ms: 150,
         task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();

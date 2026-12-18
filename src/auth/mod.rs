@@ -15,7 +15,7 @@ mod jwks;
 mod middleware;
 
 pub use jwks::{HttpJwksFetcher, JwkEntry, JwksCache, JwksFetcher};
-pub use middleware::require_github_token;
+pub use middleware::{require_cache_token_v1, require_github_token};
 
 use serde::Deserialize;
 

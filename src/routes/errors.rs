@@ -103,10 +103,6 @@ pub enum Refusal {
     /// 409: a reservation while an upload of that key is under way.
     /// Answered only by the first version's `POST caches` (spec
     /// `V1Calls`); the second version answers `{ok: false}` instead.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first emitted by the eventemper v1 routes")
-    )]
     UploadInProgress,
     /// 403: a save by a token with no write scope.
     ScopeReadOnly,

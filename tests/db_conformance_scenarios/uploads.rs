@@ -25,6 +25,7 @@ pub async fn upload_lifecycle_round_trip(db: &dyn Db) {
             folder_name: "fldr-1",
             created_at_ms: 1_700_000_000_000,
             task_id: None,
+            cache_size: None,
         })
         .await
         .unwrap();
@@ -76,6 +77,7 @@ pub async fn find_upload_by_coord_discriminates_each_field(db: &dyn Db) {
         folder_name: "f",
         created_at_ms: 0,
         task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();
@@ -148,6 +150,7 @@ pub async fn upload_claim_and_touch_report_row_presence(db: &dyn Db) {
             folder_name: "f",
             created_at_ms: 1,
             task_id: None,
+            cache_size: None,
         })
         .await
         .unwrap();
@@ -237,6 +240,7 @@ async fn seed_token_upload(
         folder_name: "f",
         created_at_ms: 5,
         task_id,
+        cache_size: None,
     })
     .await
     .unwrap()
@@ -257,6 +261,7 @@ pub async fn coord_and_task_lookup_picks_the_callers_row(db: &dyn Db) {
             folder_name: "f",
             created_at_ms: 0,
             task_id,
+            cache_size: None,
         })
         .await
         .unwrap();
@@ -312,6 +317,7 @@ pub async fn started_bump_and_settled_delete_report_the_row(db: &dyn Db) {
         folder_name: "f",
         created_at_ms: 0,
         task_id: None,
+        cache_size: None,
     })
     .await
     .unwrap();
@@ -342,4 +348,38 @@ pub async fn started_bump_and_settled_delete_report_the_row(db: &dyn Db) {
         !db.increment_upload_started(id).await.unwrap(),
         "a block after the claim finds no row"
     );
+}
+
+/// `create_upload` stores the `cacheSize` a first-version reservation
+/// declared and every upload lookup returns it; a reservation without
+/// one reads back `None`.
+pub async fn reserved_cache_size_round_trips(db: &dyn Db) {
+    let coord = scoped_coord("scn-upload-cache-size");
+    let mut rows = Vec::new();
+    for (task_id, cache_size) in [(Some(7), Some(5_000_000_000_i64)), (Some(8), None)] {
+        let row = db
+            .create_upload(NewUpload {
+                id: new_upload_id(),
+                coord,
+                folder_name: "f",
+                created_at_ms: 0,
+                task_id,
+                cache_size,
+            })
+            .await
+            .unwrap();
+        assert_eq!(row.cache_size, cache_size, "as inserted");
+        rows.push(row);
+    }
+    let by_id = db.find_upload_by_id(rows[0].id).await.unwrap().unwrap();
+    assert_eq!(by_id.cache_size, Some(5_000_000_000), "beyond 32 bits");
+    let token = rows[0].transfer_token.as_deref().unwrap();
+    let by_token = db.find_upload_by_transfer_token(token).await.unwrap();
+    assert_eq!(by_token.unwrap().cache_size, Some(5_000_000_000));
+    let by_task = db
+        .find_upload_by_coord_and_task(coord, true, 8)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(by_task.cache_size, None, "no size declared");
 }

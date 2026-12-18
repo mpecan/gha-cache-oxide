@@ -67,6 +67,7 @@ pub(super) async fn seed_task_upload(
             folder_name: &folder,
             created_at_ms: 0,
             task_id,
+            cache_size: None,
         })
         .await
         .unwrap();

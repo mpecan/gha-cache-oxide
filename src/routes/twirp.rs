@@ -53,8 +53,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{CacheScope, ScopeEntry, require_github_token};
 use crate::cache::{
-    CompleteUploadError, CompleteUploadParams, MAX_STORAGE_PROBES, complete_upload,
-    probe_storage_for_entry, purge_broken_entry, upload_under_way,
+    CompleteUploadError, CompleteUploadParams, complete_upload, match_servable_entry,
+    upload_under_way,
 };
 use crate::config::ServiceProfile;
 use crate::db::entities::{
@@ -174,6 +174,7 @@ async fn create_cache_entry(
         created_at_ms: now_ms(),
         // `None` in the `github` profile, which has no task.
         task_id: scope.task_id,
+        cache_size: None,
     };
     let upload = match state.db.create_upload(new_upload).await {
         Ok(u) => u,
@@ -280,66 +281,31 @@ async fn get_cache_entry_download_url(
     purge_and_retry_loop(&state, req).await
 }
 
-/// Runs `match_cache_entry` → probe-storage → purge-and-retry loop
-/// (issue #72). Handles every branch: hit-with-healthy-storage
-/// (return URL), hit-with-missing-storage (purge, re-match),
-/// no-match-or-cap-hit (`{ok:false}`), DB / storage errors (500).
-///
-/// Probe + purge primitives live in [`crate::cache`]; this loop is
-/// HTTP-shaped and stays here.
+/// Answers the lookup with the best match whose storage is still
+/// there ([`match_servable_entry`], issue #72): the download URL on a
+/// hit, `{ok:false}` on a miss (or once the probe cap is hit), 500 on
+/// DB / storage errors.
 async fn purge_and_retry_loop(state: &AppState, req: MatchRequest<'_>) -> Response {
-    let mut attempts = 0_u8;
-    loop {
-        let matched = match state.db.match_cache_entry(req).await {
-            Ok(Some(m)) => m,
-            Ok(None) => return Json(OkFalse { ok: false }).into_response(),
-            Err(e) => return internal_error(&e.to_string()),
-        };
-
-        if attempts >= MAX_STORAGE_PROBES {
-            tracing::warn!(
-                attempts,
-                entry_id = %matched.entry.id,
-                "GetCacheEntryDownloadURL: probe cap hit; returning ok:false",
-            );
-            return Json(OkFalse { ok: false }).into_response();
-        }
-        attempts += 1;
-
-        let probe = probe_storage_for_entry(
-            &*state.db,
-            state.storage.as_ref(),
-            state.config.enable_direct_downloads,
-            &matched.entry,
-        )
-        .await;
-        match probe {
-            Ok(true) => {
-                return match resolve_download_url(state, &matched.entry).await {
-                    Ok(url) => Json(DownloadOk {
-                        ok: true,
-                        signed_download_url: url,
-                        matched_key: matched.entry.key,
-                    })
-                    .into_response(),
-                    Err(e) => internal_error(&e.to_string()),
-                };
-            }
-            Ok(false) => {
-                tracing::info!(
-                    entry_id = %matched.entry.id,
-                    location_id = %matched.entry.location_id,
-                    "GetCacheEntryDownloadURL: storage gone; purging and retrying",
-                );
-                if let Err(e) = purge_broken_entry(&*state.db, &matched.entry).await {
-                    return internal_error(&e.to_string());
-                }
-                // Fall through; the loop body re-runs match_cache_entry.
-                // The just-purged entry is gone (FK CASCADE removed it),
-                // so the next-best candidate is now selected.
-            }
-            Err(e) => return internal_error(&e.to_string()),
-        }
+    let matched = match_servable_entry(
+        &*state.db,
+        state.storage.as_ref(),
+        state.config.enable_direct_downloads,
+        req,
+    )
+    .await;
+    let entry = match matched {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return Json(OkFalse { ok: false }).into_response(),
+        Err(e) => return internal_error(&e.to_string()),
+    };
+    match resolve_download_url(state, &entry).await {
+        Ok(url) => Json(DownloadOk {
+            ok: true,
+            signed_download_url: url,
+            matched_key: entry.key,
+        })
+        .into_response(),
+        Err(e) => internal_error(&e.to_string()),
     }
 }
 
@@ -405,7 +371,7 @@ async fn resolve_download_url(state: &AppState, entry: &CacheEntry) -> Result<St
 /// - `eventemper`: the scope with `Permission == 3` (spec `Scopes`: "a
 ///   save writes in the one scope with permission 3"). The forge mints
 ///   at most one; should a token carry several, the first is used.
-fn find_write_scope(profile: ServiceProfile, scope: &CacheScope) -> Option<&str> {
+pub(crate) fn find_write_scope(profile: ServiceProfile, scope: &CacheScope) -> Option<&str> {
     let writable = |s: &&ScopeEntry| match profile {
         ServiceProfile::Github => s.permission >= 2,
         ServiceProfile::Eventemper => s.permission == 3,
@@ -418,7 +384,7 @@ fn find_write_scope(profile: ServiceProfile, scope: &CacheScope) -> Option<&str>
 /// - `github`: by permission, highest first (upstream's sort).
 /// - `eventemper`: as the token's `ac` lists them, unsorted (spec
 ///   `Scopes`: "a lookup searches the scopes in that order").
-fn lookup_scopes(profile: ServiceProfile, scopes: &[ScopeEntry]) -> Vec<String> {
+pub(crate) fn lookup_scopes(profile: ServiceProfile, scopes: &[ScopeEntry]) -> Vec<String> {
     match profile {
         ServiceProfile::Github => scopes_by_permission_desc(scopes),
         ServiceProfile::Eventemper => scopes.iter().map(|s| s.scope.clone()).collect(),
@@ -457,7 +423,7 @@ fn upload_address_id(profile: ServiceProfile, upload: &Upload) -> Option<String>
     }
 }
 
-fn trim_slash(url: &str) -> &str {
+pub(crate) fn trim_slash(url: &str) -> &str {
     url.trim_end_matches('/')
 }
 

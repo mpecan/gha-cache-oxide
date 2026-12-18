@@ -288,6 +288,7 @@ pub async fn run_conformance_suite(db: &dyn Db) {
     scenarios::upload_claim_and_touch_report_row_presence(db).await;
     scenarios::transfer_token_resolves_byte_for_byte(db).await;
     scenarios::coord_and_task_lookup_picks_the_callers_row(db).await;
+    scenarios::reserved_cache_size_round_trips(db).await;
     scenarios::started_bump_and_settled_delete_report_the_row(db).await;
     scenarios::find_location_for_entry_join(db).await;
     scenarios::touch_location_downloaded_sets_timestamp(db).await;
@@ -375,6 +376,7 @@ db_conformance_cases!(
     upload_claim_and_touch_report_row_presence,
     transfer_token_resolves_byte_for_byte,
     coord_and_task_lookup_picks_the_callers_row,
+    reserved_cache_size_round_trips,
     started_bump_and_settled_delete_report_the_row,
     find_location_for_entry_join,
     touch_location_downloaded_sets_timestamp,
@@ -427,6 +429,7 @@ db_conformance_cases!(
     upload_claim_and_touch_report_row_presence,
     transfer_token_resolves_byte_for_byte,
     coord_and_task_lookup_picks_the_callers_row,
+    reserved_cache_size_round_trips,
     started_bump_and_settled_delete_report_the_row,
     find_location_for_entry_join,
     touch_location_downloaded_sets_timestamp,
@@ -479,6 +482,7 @@ db_conformance_cases!(
     upload_claim_and_touch_report_row_presence,
     transfer_token_resolves_byte_for_byte,
     coord_and_task_lookup_picks_the_callers_row,
+    reserved_cache_size_round_trips,
     started_bump_and_settled_delete_report_the_row,
     find_location_for_entry_join,
     touch_location_downloaded_sets_timestamp,

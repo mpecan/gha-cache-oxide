@@ -32,15 +32,32 @@ use crate::state::AppState;
 /// never as a propagated error type.
 pub async fn require_github_token(
     State(state): State<AppState>,
-    mut req: Request<Body>,
+    req: Request<Body>,
     next: Next,
 ) -> Response {
-    match authenticate(&state, req.headers()).await {
+    guard(&state, Surface::Twirp, req, next).await
+}
+
+/// [`require_github_token`] for the first-version paths.
+///
+/// Guards `_apis/artifactcache` in the `eventemper` profile: the same
+/// token checks and [`CacheScope`], with the 401 in the first version's
+/// body shape (`{code: "access.sign_in_required", message}`).
+pub async fn require_cache_token_v1(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    guard(&state, Surface::Rest, req, next).await
+}
+
+async fn guard(state: &AppState, surface: Surface, mut req: Request<Body>, next: Next) -> Response {
+    match authenticate(state, req.headers()).await {
         Ok(scope) => {
             req.extensions_mut().insert(scope);
             next.run(req).await
         }
-        Err(err) => unauthorized_response(&state.config, &err),
+        Err(err) => unauthorized_response(&state.config, surface, &err),
     }
 }
 
@@ -187,11 +204,12 @@ fn parse_decimal(raw: &str) -> Option<i64> {
 /// output (`{statusCode, message}`) so mixed-deployment operators see
 /// consistent error payloads.
 ///
-/// `eventemper` profile: this middleware guards the twirp surface, so
-/// the body is twirp's own (`{code: "unauthenticated", msg}`) plus the
-/// stable code `access.sign_in_required`. The reason is logged, not
+/// `eventemper` profile: the stable code `access.sign_in_required` in
+/// the guarded surface's shape: on twirp, twirp's own
+/// (`{code: "unauthenticated", msg}`) plus the stable code; on the
+/// first-version paths, `{code, message}`. The reason is logged, not
 /// sent, so a caller learns nothing about why its token failed.
-fn unauthorized_response(config: &AppConfig, err: &AuthError) -> Response {
+fn unauthorized_response(config: &AppConfig, surface: Surface, err: &AuthError) -> Response {
     let message = if config.is_eventemper() {
         tracing::info!(reason = %err, "refused cache token");
         "A valid cache token is required.".to_owned()
@@ -200,7 +218,7 @@ fn unauthorized_response(config: &AppConfig, err: &AuthError) -> Response {
     };
     refuse(
         config.service_profile,
-        Surface::Twirp,
+        surface,
         Refusal::SignInRequired,
         &message,
     )

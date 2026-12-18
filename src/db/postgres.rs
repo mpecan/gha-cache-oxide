@@ -72,8 +72,9 @@ impl Db for PostgresDb {
     async fn create_upload(&self, u: NewUpload<'_>) -> Result<Upload, sqlx::Error> {
         sqlx::query(
             "INSERT INTO uploads \
-             (id, key, version, scope, \"repoId\", \"createdAt\", \"folderName\", \"transferToken\", \"taskId\") \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+             (id, key, version, scope, \"repoId\", \"createdAt\", \"folderName\", \"transferToken\", \"taskId\", \
+              \"cacheSize\") \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(u.id)
         .bind(u.coord.key)
@@ -84,6 +85,7 @@ impl Db for PostgresDb {
         .bind(u.folder_name)
         .bind(new_transfer_token())
         .bind(u.task_id)
+        .bind(u.cache_size)
         .execute(&self.pool)
         .await?;
 
