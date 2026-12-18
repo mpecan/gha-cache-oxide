@@ -122,10 +122,12 @@ pub(super) struct ProfileInputs<'a> {
 ///   with the profile's own v1 routes.
 /// - `API_BASE_URL` must be https unless its host is loopback
 ///   (`TransferAddresses`).
-/// - `TOKEN_JWKS_URL` must be https unless its host is loopback: the
-///   key set is the only trust anchor for cache tokens, so a plain-http
-///   fetch would let anyone on the path mint them
-///   (`TheCacheTokenCarriesTheScope`).
+///
+/// A plain-http `TOKEN_JWKS_URL` to a non-loopback host is not refused
+/// (neither the spec nor the agreed startup refusals rule it out, and a
+/// cluster-internal forge address is a valid setup) but warned about
+/// loudly: the key set is the cache tokens' only trust anchor, so
+/// anyone on that path could mint them ([`jwks_url_is_plain_http`]).
 pub(super) fn validate_profile(inputs: &ProfileInputs<'_>) -> Result<(), ConfigError> {
     if inputs.profile != ServiceProfile::Eventemper {
         return Ok(());
@@ -154,13 +156,22 @@ pub(super) fn validate_profile(inputs: &ProfileInputs<'_>) -> Result<(), ConfigE
             "must be https unless its host is a loopback address",
         ));
     }
-    if !is_https_or_loopback(inputs.token_jwks_url) {
-        return Err(refused(
-            "TOKEN_JWKS_URL",
-            "must be https unless its host is a loopback address: the key set is the cache tokens' trust anchor",
-        ));
+    if jwks_url_is_plain_http(inputs) {
+        tracing::warn!(
+            var = "TOKEN_JWKS_URL",
+            url = %inputs.token_jwks_url,
+            "TOKEN_JWKS_URL is not https and its host is not loopback: the key set is the \
+             cache tokens' trust anchor, so anyone on that network path could mint tokens",
+        );
     }
     Ok(())
+}
+
+/// Whether the `eventemper` profile's `TOKEN_JWKS_URL` is fetched over
+/// plain http from a non-loopback host, which [`validate_profile`]
+/// warns about.
+pub(super) fn jwks_url_is_plain_http(inputs: &ProfileInputs<'_>) -> bool {
+    inputs.profile == ServiceProfile::Eventemper && !is_https_or_loopback(inputs.token_jwks_url)
 }
 
 const fn refused(var: &'static str, reason: &'static str) -> ConfigError {
@@ -288,31 +299,30 @@ mod tests {
     }
 
     #[test]
-    fn eventemper_refuses_plain_http_jwks_url() {
+    fn eventemper_accepts_plain_http_jwks_url_with_a_warning() {
         let base = Url::parse("https://cache.example").unwrap();
         let plain = Url::parse("http://forge.internal/api/v1/actions/cache/jwks").unwrap();
         let i = ProfileInputs {
             token_jwks_url: &plain,
             ..inputs(&base)
         };
-        assert!(matches!(
-            validate_profile(&i),
-            Err(ConfigError::RefusedByProfile {
-                var: "TOKEN_JWKS_URL",
-                ..
-            })
-        ));
-        let loopback = Url::parse("http://127.0.0.1:3000/jwks").unwrap();
-        let i = ProfileInputs {
-            token_jwks_url: &loopback,
-            ..inputs(&base)
-        };
         assert!(validate_profile(&i).is_ok());
+        assert!(jwks_url_is_plain_http(&i), "warned about");
+        for ok in ["https://forge.example/jwks", "http://127.0.0.1:3000/jwks"] {
+            let url = Url::parse(ok).unwrap();
+            let i = ProfileInputs {
+                token_jwks_url: &url,
+                ..inputs(&base)
+            };
+            assert!(validate_profile(&i).is_ok());
+            assert!(!jwks_url_is_plain_http(&i), "{ok}");
+        }
         let github = ProfileInputs {
             profile: ServiceProfile::Github,
             token_jwks_url: &plain,
             ..inputs(&base)
         };
         assert!(validate_profile(&github).is_ok());
+        assert!(!jwks_url_is_plain_http(&github));
     }
 }

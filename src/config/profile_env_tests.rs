@@ -151,10 +151,6 @@ fn eventemper_profile_refuses_weakening_settings() {
         ("ENABLE_DIRECT_DOWNLOADS", "true"),
         ("FORGEJO_CACHE_SECRET", "s3cret"),
         ("API_BASE_URL", "http://cache.example"),
-        (
-            "TOKEN_JWKS_URL",
-            "http://forge.example/api/v1/actions/cache/jwks",
-        ),
     ] {
         let mut env = eventemper_env();
         set(&mut env, var, Some(value));
@@ -163,6 +159,25 @@ fn eventemper_profile_refuses_weakening_settings() {
             other => panic!("expected refusal of {var}, got {other:?}"),
         }
     }
+}
+
+/// A cluster-internal plain-http forge address is a valid setup; it is
+/// warned about at startup, not refused.
+#[test]
+fn eventemper_profile_accepts_a_plain_http_jwks_url() {
+    let mut env = eventemper_env();
+    set(
+        &mut env,
+        "TOKEN_JWKS_URL",
+        Some("http://forge.svc:3000/api/v1/actions/cache/jwks"),
+    );
+    with_env(&env, || {
+        let cfg = AppConfig::from_env().unwrap();
+        assert_eq!(
+            cfg.token.jwks_url.as_str(),
+            "http://forge.svc:3000/api/v1/actions/cache/jwks"
+        );
+    });
 }
 
 #[test]

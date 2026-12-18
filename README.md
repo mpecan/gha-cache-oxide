@@ -70,9 +70,12 @@ paths the refusal body keeps twirp's `{"code", "msg"}` and adds
 `{"code": "<stable code>", "message": "..."}`. The profile also
 refuses at startup, naming the variable: `SKIP_TOKEN_VALIDATION=true`,
 `ENABLE_DIRECT_DOWNLOADS=true`, a set `FORGEJO_CACHE_SECRET` (its v1
-routes collide with this profile's), and an `API_BASE_URL` or
-`TOKEN_JWKS_URL` that is not `https` unless its host is loopback
-(`localhost`, `127.0.0.0/8`, `[::1]`). In every profile the key-set
+routes collide with this profile's), and an `API_BASE_URL` that is
+not `https` unless its host is loopback (`localhost`, `127.0.0.0/8`,
+`[::1]`). A `TOKEN_JWKS_URL` that is plain `http` to a non-loopback
+host (a cluster-internal forge address, say) is accepted with a
+startup warning: the key set is the cache tokens' trust anchor, so
+that network path must be trusted. In every profile the key-set
 fetch refuses a redirect from `https` to a non-`https` URL. The catch-all proxy to `DEFAULT_ACTIONS_RESULTS_URL` is off:
 unmatched paths answer `404` with `access.not_found`.
 
