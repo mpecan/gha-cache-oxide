@@ -25,6 +25,7 @@ fn params(
         case_sensitive: false,
         bound_task,
         upload_ttl,
+        expected_size: None,
     }
 }
 

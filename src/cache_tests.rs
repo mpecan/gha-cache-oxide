@@ -127,6 +127,7 @@ async fn happy_path_commits_entry_and_removes_upload() {
             case_sensitive: false,
             bound_task: None,
             upload_ttl: None,
+            expected_size: None,
         },
     )
     .await
@@ -151,6 +152,7 @@ async fn missing_upload_returns_not_found_without_mutating_state() {
             case_sensitive: false,
             bound_task: None,
             upload_ttl: None,
+            expected_size: None,
         },
     )
     .await
@@ -175,6 +177,7 @@ async fn no_parts_uploaded_deletes_row_and_returns_error() {
             case_sensitive: false,
             bound_task: None,
             upload_ttl: None,
+            expected_size: None,
         },
     )
     .await
@@ -199,6 +202,7 @@ async fn started_finished_mismatch_deletes_row_and_returns_error() {
             case_sensitive: false,
             bound_task: None,
             upload_ttl: None,
+            expected_size: None,
         },
     )
     .await
@@ -230,6 +234,7 @@ async fn disk_count_mismatch_deletes_row_and_returns_error() {
             case_sensitive: false,
             bound_task: None,
             upload_ttl: None,
+            expected_size: None,
         },
     )
     .await
@@ -279,6 +284,7 @@ async fn overwriting_existing_entry_deletes_previous_location_row() {
             case_sensitive: false,
             bound_task: None,
             upload_ttl: None,
+            expected_size: None,
         },
     )
     .await
@@ -336,6 +342,7 @@ async fn overwriting_existing_entry_deletes_previous_folder_from_storage() {
             case_sensitive: false,
             bound_task: None,
             upload_ttl: None,
+            expected_size: None,
         },
     )
     .await
@@ -362,6 +369,7 @@ async fn concurrent_finalize_commits_once_and_keeps_blobs() {
         case_sensitive: false,
         bound_task: None,
         upload_ttl: None,
+        expected_size: None,
     };
 
     let (a, b) = tokio::join!(
@@ -395,6 +403,7 @@ async fn bound_task_finalises_only_its_own_upload() {
         case_sensitive: false,
         bound_task,
         upload_ttl: None,
+        expected_size: None,
     };
 
     let err = complete_upload(&fx.db, fx.adapter.as_ref(), params(Some(8)))
@@ -427,6 +436,7 @@ async fn bound_task_refuses_an_unbound_upload() {
             case_sensitive: false,
             bound_task: Some(7),
             upload_ttl: None,
+            expected_size: None,
         },
     )
     .await

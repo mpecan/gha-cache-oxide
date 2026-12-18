@@ -91,6 +91,40 @@ struct KeyVersionBody {
     version: String,
 }
 
+/// `FinalizeCacheEntryUpload`'s body. `size_bytes` is kept raw: only
+/// the `eventemper` profile reads it ([`declared_size`]); the `github`
+/// profile ignores it as upstream does, whatever it holds.
+#[derive(Debug, Deserialize)]
+struct FinalizeBody {
+    key: String,
+    version: String,
+    #[serde(default, alias = "sizeBytes")]
+    size_bytes: Option<serde_json::Value>,
+}
+
+/// The size the finalize must make: the declared `size_bytes` in the
+/// `eventemper` profile (spec `V2Calls`), none in the `github` profile.
+/// An unreadable `size_bytes` is refused as `request.malformed`.
+fn expected_size(profile: ServiceProfile, body: &FinalizeBody) -> Result<Option<u64>, Response> {
+    if profile != ServiceProfile::Eventemper {
+        return Ok(None);
+    }
+    declared_size(body.size_bytes.as_ref())
+        .map_err(|()| refuse_twirp(profile, Refusal::Malformed, "size_bytes is not an int64"))
+}
+
+/// The declared `size_bytes`, a protobuf `int64`: protobuf JSON writes
+/// it as a decimal string, Go clients may send a number; both are
+/// accepted. `Ok(None)` when absent; `Err` when it is neither.
+fn declared_size(raw: Option<&serde_json::Value>) -> Result<Option<u64>, ()> {
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => n.as_u64().map(Some).ok_or(()),
+        Some(serde_json::Value::String(t)) => t.parse().map(Some).map_err(|_| ()),
+        Some(_) => Err(()),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct DownloadBody {
     key: String,
@@ -198,7 +232,7 @@ async fn create_cache_entry(
 async fn finalize_cache_entry_upload(
     State(state): State<AppState>,
     Extension(scope): Extension<CacheScope>,
-    body: Result<Json<KeyVersionBody>, JsonRejection>,
+    body: Result<Json<FinalizeBody>, JsonRejection>,
 ) -> Response {
     let profile = state.config.service_profile;
     let body = match parse_body(profile, body) {
@@ -213,6 +247,10 @@ async fn finalize_cache_entry_upload(
         );
     };
 
+    let expected_size = match expected_size(profile, &body) {
+        Ok(size) => size,
+        Err(resp) => return resp,
+    };
     let coord = CacheEntryCoord {
         key: &body.key,
         version: &body.version,
@@ -231,6 +269,7 @@ async fn finalize_cache_entry_upload(
             // `github` profile carries no task, so checks none.
             bound_task: scope.task_id,
             upload_ttl: state.config.upload_bound(),
+            expected_size,
         },
     )
     .await
@@ -246,7 +285,8 @@ async fn finalize_cache_entry_upload(
         Err(
             e @ (CompleteUploadError::NoPartsUploaded
             | CompleteUploadError::PartsCountMismatch { .. }
-            | CompleteUploadError::DiskCountMismatch { .. }),
+            | CompleteUploadError::DiskCountMismatch { .. }
+            | CompleteUploadError::SizeMismatch { .. }),
         ) => refuse_twirp(profile, Refusal::UploadIncomplete, &e.to_string()),
         Err(CompleteUploadError::Db(e)) => internal_error(&e.to_string()),
         Err(CompleteUploadError::Storage(e)) => internal_error(&e.to_string()),

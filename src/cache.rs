@@ -46,6 +46,9 @@ pub(crate) enum CompleteUploadError {
     #[error("uploaded part count {db} does not match disk count {disk}")]
     DiskCountMismatch { db: i64, disk: u64 },
 
+    #[error("uploaded {actual} bytes but size_bytes declared {expected}")]
+    SizeMismatch { expected: u64, actual: u64 },
+
     #[error("db error: {0}")]
     Db(#[from] sqlx::Error),
 
@@ -79,6 +82,11 @@ pub(crate) struct CompleteUploadParams<'a> {
     /// [`CompleteUploadError::UploadNotFound`]. `None` sets no bound
     /// (`github` profile: the reaper alone ends an upload).
     pub upload_ttl: Option<Duration>,
+    /// The `size_bytes` the finalize declared (`eventemper` profile).
+    /// When set, blocks that do not add up to it are an incomplete
+    /// upload (Eventemper spec, `V2Calls`). `None` checks no size
+    /// (`github` profile, as upstream).
+    pub expected_size: Option<u64>,
 }
 
 /// Validates a finished upload and commits it as a cache entry.
@@ -93,7 +101,9 @@ pub(crate) struct CompleteUploadParams<'a> {
 /// 2. Require `finished_part_upload_count > 0`.
 /// 3. Require `started_part_upload_count == finished_part_upload_count`.
 /// 4. Re-count files under `<folder>/parts/` on disk; require equality
-///    with `finished_part_upload_count`.
+///    with `finished_part_upload_count`. With
+///    [`CompleteUploadParams::expected_size`] set, the parts' bytes
+///    must also add up to it.
 /// 5. In one DB transaction: delete the `uploads` row only while no
 ///    block is in flight and the part count is the validated one (a
 ///    block admitted since step 3 fails the finalize as incomplete),
@@ -102,7 +112,7 @@ pub(crate) struct CompleteUploadParams<'a> {
 ///    `storage_locations` row that was superseded.
 /// 6. Best-effort: delete the old folder from blob storage.
 ///
-/// The three validation-class failures (2, 3, 4) delete the `uploads`
+/// The validation-class failures (2, 3, 4) delete the `uploads`
 /// row before returning — the upload is unrecoverable and letting the
 /// client retry against the same id would loop on the same error.
 ///
@@ -125,7 +135,7 @@ pub(crate) async fn complete_upload(
     }
 
     validate_upload_counts(db, &upload).await?;
-    validate_disk_parts(db, adapter, &upload).await?;
+    validate_disk_parts(db, adapter, &upload, params.expected_size).await?;
 
     let outcome = commit_upload_tx(
         db,
@@ -290,6 +300,7 @@ async fn validate_disk_parts(
     db: &dyn Db,
     adapter: &dyn StorageAdapter,
     upload: &Upload,
+    expected_size: Option<u64>,
 ) -> Result<(), CompleteUploadError> {
     let parts_folder = format!("{}/parts", upload.folder_name);
     let disk_count = adapter.count_files_in_folder(&parts_folder).await?;
@@ -299,6 +310,14 @@ async fn validate_disk_parts(
             db: upload.finished_part_upload_count,
             disk: disk_count,
         });
+    }
+    if let Some(expected) = expected_size {
+        let parts = adapter.list_folder(&parts_folder).await?;
+        let actual = parts.iter().map(|p| p.size).fold(0, u64::saturating_add);
+        if actual != expected {
+            db.delete_upload(upload.id).await?;
+            return Err(CompleteUploadError::SizeMismatch { expected, actual });
+        }
     }
     Ok(())
 }

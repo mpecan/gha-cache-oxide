@@ -317,3 +317,101 @@ async fn github_profile_keeps_the_numeric_upload_address() {
     assert_eq!(row.task_id, None, "the github profile has no task");
     assert_eq!(srv.put(&upload).await.status(), StatusCode::CREATED);
 }
+
+async fn finalize_sized(srv: &Server, token: &str, key: &str, size: Value) -> reqwest::Response {
+    srv.twirp(
+        "FinalizeCacheEntryUpload",
+        Some(token),
+        &json!({"key": key, "version": "v1", "size_bytes": size}).to_string(),
+    )
+    .await
+}
+
+/// Blocks that do not make `size_bytes` are an incomplete upload
+/// (Eventemper spec, `V2Calls`), even when every block that started
+/// also finished; v1 refuses the same short upload the same way.
+#[tokio::test]
+async fn blocks_short_of_size_bytes_are_an_incomplete_upload() {
+    let srv = serve(ServiceProfile::Eventemper).await;
+    let token = write_token();
+    // `put` sends the five bytes "chunk".
+    for (key, size) in [("short-str", json!("10")), ("short-num", json!(10))] {
+        let upload = srv.reserve(&token, key).await;
+        assert_eq!(srv.put(&upload).await.status(), StatusCode::CREATED);
+        assert_twirp(
+            finalize_sized(&srv, &token, key, size).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+            "actions.cache_upload_incomplete",
+        )
+        .await;
+        assert!(
+            srv.db
+                .find_upload_by_transfer_token(address_id(&upload))
+                .await
+                .unwrap()
+                .is_none(),
+            "the incomplete upload was discarded"
+        );
+    }
+}
+
+#[tokio::test]
+async fn blocks_that_make_size_bytes_finalize() {
+    let srv = serve(ServiceProfile::Eventemper).await;
+    let token = write_token();
+    for (key, size) in [("exact-str", json!("5")), ("exact-num", json!(5))] {
+        let upload = srv.reserve(&token, key).await;
+        assert_eq!(srv.put(&upload).await.status(), StatusCode::CREATED);
+        let resp = finalize_sized(&srv, &token, key, size).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["ok"], true, "{body}");
+    }
+    // The camelCase name protobuf JSON also allows.
+    let upload = srv.reserve(&token, "camel").await;
+    assert_eq!(srv.put(&upload).await.status(), StatusCode::CREATED);
+    let resp = srv
+        .twirp(
+            "FinalizeCacheEntryUpload",
+            Some(&token),
+            &json!({"key": "camel", "version": "v1", "sizeBytes": "6"}).to_string(),
+        )
+        .await;
+    assert_twirp(
+        resp,
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+        "actions.cache_upload_incomplete",
+    )
+    .await;
+}
+
+/// The `github` profile keeps upstream's rule: `size_bytes` is not
+/// checked.
+#[tokio::test]
+async fn github_profile_does_not_check_size_bytes() {
+    let srv = serve(ServiceProfile::Github).await;
+    let token = write_token();
+    let upload = srv.reserve(&token, "github-size").await;
+    assert_eq!(srv.put(&upload).await.status(), StatusCode::CREATED);
+    let resp = finalize_sized(&srv, &token, "github-size", json!("10")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn unreadable_size_bytes_is_malformed() {
+    let srv = serve(ServiceProfile::Eventemper).await;
+    let token = write_token();
+    let upload = srv.reserve(&token, "bad-size").await;
+    assert_eq!(srv.put(&upload).await.status(), StatusCode::CREATED);
+    for size in [json!("five"), json!(-5), json!([5])] {
+        assert_twirp(
+            finalize_sized(&srv, &token, "bad-size", size).await,
+            StatusCode::BAD_REQUEST,
+            "malformed",
+            "request.malformed",
+        )
+        .await;
+    }
+}
