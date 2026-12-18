@@ -126,7 +126,10 @@ async fn commit_with_gap_between_chunks_is_rejected() {
     assert_eq!(r.commit(id, None).await, StatusCode::BAD_REQUEST);
     assert_eq!(r.find("gap", VERSION).await.0, StatusCode::NO_CONTENT);
     assert!(srv.db.find_upload_by_id(id).await.unwrap().is_none());
-    assert!(srv.storage.list_folder(&folder).await.unwrap().is_empty());
+    assert_eq!(
+        srv.storage.list_folder(&folder).await.unwrap(),
+        Vec::<gha_cache_oxide::storage::ObjectInfo>::new()
+    );
 }
 
 #[tokio::test]
@@ -361,12 +364,9 @@ async fn recommitting_a_key_replaces_the_entry_and_its_blobs() {
     let (_, bytes) = r.find_and_download("recommit", VERSION).await;
     assert_eq!(bytes.as_ref(), [2; 70].as_slice());
     assert_eq!(srv.db.count_storage_locations().await.unwrap(), 1);
-    assert!(
-        srv.storage
-            .list_folder(&old_folder)
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        srv.storage.list_folder(&old_folder).await.unwrap(),
+        Vec::<gha_cache_oxide::storage::ObjectInfo>::new()
     );
 }
 

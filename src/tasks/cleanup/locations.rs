@@ -109,7 +109,7 @@ mod tests {
         let db = fresh_db().await;
         let storage = FakeStorage::new();
         assert_eq!(run(&db, &storage).await, 0);
-        assert!(storage.deleted_folders().is_empty());
+        assert_eq!(storage.deleted_folders(), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -138,7 +138,7 @@ mod tests {
         let deleted = run(&db, &storage).await;
 
         assert_eq!(deleted, 0);
-        assert!(storage.deleted_folders().is_empty());
+        assert_eq!(storage.deleted_folders(), Vec::<String>::new());
         assert!(
             db.find_location_for_entry("entry-ref")
                 .await
