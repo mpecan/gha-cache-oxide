@@ -16,10 +16,13 @@
 //! - auth, scope and not-found failures carry `message` (e.g.
 //!   `CreateCacheEntry.post.ts:27`, `FinalizeCacheEntryUpload.ts:30-32`)
 //!
-//! The port mirrors that split: the module-private `bad_request_body`
-//! helper emits `{statusCode, statusMessage}` for body-parse failures,
-//! while every other error path uses the crate-internal `error_response`
-//! helper which emits `{statusCode, message}`.
+//! The port mirrors that split in the `github` profile. Every refusal
+//! goes through `routes::errors::refuse`, which emits
+//! `{statusCode, statusMessage}` for body-parse failures and
+//! `{statusCode, message}` for the rest. In the `eventemper` profile
+//! the same call emits twirp's own `{code, msg}` plus the stable code
+//! under `error_code`. Internal (500) failures keep the
+//! `{statusCode, message}` body in both profiles.
 //!
 //! # Deviations from upstream
 //!
@@ -43,27 +46,28 @@
 use axum::Router;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, State};
-use axum::http::StatusCode;
 use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::auth::{CacheScope, ScopeEntry, require_github_token};
 use crate::cache::{
     CompleteUploadError, CompleteUploadParams, MAX_STORAGE_PROBES, complete_upload,
     probe_storage_for_entry, purge_broken_entry,
 };
+use crate::config::ServiceProfile;
 use crate::db::entities::{CacheEntry, CacheEntryCoord, MatchRequest, NewUpload};
 use crate::db::id::{new_upload_id, now_ms};
-use crate::routes::errors::{bad_request, forbidden, internal_error, not_found};
+use crate::routes::errors::{Refusal, Surface, internal_error, refuse};
+use crate::routes::proxy::twirp_fallbacks;
 use crate::state::AppState;
 
 /// Builds the Twirp sub-router with the auth middleware applied.
 /// Expected to be `nest`ed under the full `CacheService` path in `lib.rs`.
+/// The profile's fallbacks go on before the auth layer, so it wraps them.
 pub fn router(state: AppState) -> Router<AppState> {
-    Router::new()
+    let router = Router::new()
         .route("/CreateCacheEntry", post(create_cache_entry))
         .route(
             "/FinalizeCacheEntryUpload",
@@ -72,7 +76,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route(
             "/GetCacheEntryDownloadURL",
             post(get_cache_entry_download_url),
-        )
+        );
+    twirp_fallbacks(router, state.config.service_profile)
         .layer(axum_mw::from_fn_with_state(state, require_github_token))
 }
 
@@ -123,12 +128,17 @@ async fn create_cache_entry(
     Extension(scope): Extension<CacheScope>,
     body: Result<Json<KeyVersionBody>, JsonRejection>,
 ) -> Response {
-    let body = match parse_body(body) {
+    let profile = state.config.service_profile;
+    let body = match parse_body(profile, body) {
         Ok(b) => b,
         Err(resp) => return resp,
     };
     let Some(write_scope) = find_write_scope(&scope) else {
-        return forbidden("No scope with write permission found");
+        return refuse_twirp(
+            profile,
+            Refusal::ScopeReadOnly,
+            "No scope with write permission found",
+        );
     };
 
     let coord = CacheEntryCoord {
@@ -174,12 +184,17 @@ async fn finalize_cache_entry_upload(
     Extension(scope): Extension<CacheScope>,
     body: Result<Json<KeyVersionBody>, JsonRejection>,
 ) -> Response {
-    let body = match parse_body(body) {
+    let profile = state.config.service_profile;
+    let body = match parse_body(profile, body) {
         Ok(b) => b,
         Err(resp) => return resp,
     };
     let Some(write_scope) = find_write_scope(&scope) else {
-        return forbidden("No scope with write permission found");
+        return refuse_twirp(
+            profile,
+            Refusal::ScopeReadOnly,
+            "No scope with write permission found",
+        );
     };
 
     let coord = CacheEntryCoord {
@@ -204,12 +219,14 @@ async fn finalize_cache_entry_upload(
             entry_id: upload.id.to_string(),
         })
         .into_response(),
-        Err(CompleteUploadError::UploadNotFound) => not_found("Upload not found"),
+        Err(CompleteUploadError::UploadNotFound) => {
+            refuse_twirp(profile, Refusal::NotFound, "Upload not found")
+        }
         Err(
             e @ (CompleteUploadError::NoPartsUploaded
             | CompleteUploadError::PartsCountMismatch { .. }
             | CompleteUploadError::DiskCountMismatch { .. }),
-        ) => bad_request(&e.to_string()),
+        ) => refuse_twirp(profile, Refusal::UploadIncomplete, &e.to_string()),
         Err(CompleteUploadError::Db(e)) => internal_error(&e.to_string()),
         Err(CompleteUploadError::Storage(e)) => internal_error(&e.to_string()),
     }
@@ -220,7 +237,8 @@ async fn get_cache_entry_download_url(
     Extension(scope): Extension<CacheScope>,
     body: Result<Json<DownloadBody>, JsonRejection>,
 ) -> Response {
-    let body = match parse_body(body) {
+    let profile = state.config.service_profile;
+    let body = match parse_body(profile, body) {
         Ok(b) => b,
         Err(resp) => return resp,
     };
@@ -382,36 +400,29 @@ fn trim_slash(url: &str) -> &str {
     url.trim_end_matches('/')
 }
 
-/// Extracts the body from a `Result<Json<T>, JsonRejection>` extractor,
-/// converting any rejection to the upstream-compatible 400 body shape
-/// `{statusCode, statusMessage}`. Returned as `Err(Response)` so handlers
-/// can `?`-chain or `match` on it.
+/// Extracts the body, turning a rejection into a 400
+/// [`Refusal::Malformed`] (upstream's `{statusCode, statusMessage}` in
+/// the `github` profile, per `CreateCacheEntry.post.ts:18-20`).
 ///
-/// `axum::http::Response` is ~128 bytes, which trips `result_large_err`;
-/// the helper is called once per handler so the size is irrelevant — the
-/// alternative (`Box<Response>`) trades an allocation for nothing.
+/// `Response` (~128 bytes) trips `result_large_err`; boxing it would
+/// trade an allocation for nothing on a once-per-handler call.
 #[allow(clippy::result_large_err)]
-fn parse_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
+fn parse_body<T>(
+    profile: ServiceProfile,
+    body: Result<Json<T>, JsonRejection>,
+) -> Result<T, Response> {
     match body {
         Ok(Json(b)) => Ok(b),
-        Err(rej) => Err(bad_request_body(&format!(
-            "Invalid body: {}",
-            rej.body_text()
-        ))),
+        Err(rej) => Err(refuse_twirp(
+            profile,
+            Refusal::Malformed,
+            &format!("Invalid body: {}", rej.body_text()),
+        )),
     }
 }
 
-/// 400 with the upstream `statusMessage` key — used for body-validation
-/// failures, mirroring `CreateCacheEntry.post.ts:18-20` and the other two
-/// handlers' zod-rejection paths. Stays local to this module because
-/// no other route produces h3/zod-shaped bodies (everything else uses
-/// [`crate::routes::errors::bad_request`]).
-fn bad_request_body(message: &str) -> Response {
-    let body = Json(json!({
-        "statusCode": StatusCode::BAD_REQUEST.as_u16(),
-        "statusMessage": message,
-    }));
-    (StatusCode::BAD_REQUEST, body).into_response()
+fn refuse_twirp(profile: ServiceProfile, refusal: Refusal, message: &str) -> Response {
+    refuse(profile, Surface::Twirp, refusal, message)
 }
 
 #[cfg(test)]

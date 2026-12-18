@@ -426,7 +426,7 @@ pub(super) async fn get_artifact(
     }
 
     let metrics = Arc::clone(&state.metrics);
-    let resp = blob::download(State(state), Path(entry.id.clone())).await;
+    let resp = blob::download(State(state), Ok(Path(entry.id.clone()))).await;
     if !resp.status().is_success() {
         return resp;
     }

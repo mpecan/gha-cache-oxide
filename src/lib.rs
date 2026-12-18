@@ -107,8 +107,12 @@ pub fn build_app(state: AppState) -> Router {
     // that don't match any explicit route above. The `eventemper`
     // profile exposes no proxy to another service (Eventemper spec,
     // `TransferAddresses`): unmatched paths answer 404 there.
+    // A wrong HTTP method on a served path gets the same coded 404
+    // there; set last so it reaches every nested and merged route
+    // (the twirp routes carry their own, inside their auth layer).
     let app = if state.config.is_eventemper() {
         app.fallback(routes::proxy::not_found_fallback)
+            .method_not_allowed_fallback(routes::proxy::method_not_allowed_fallback)
     } else {
         app.fallback(routes::proxy::fallback)
     };

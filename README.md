@@ -75,6 +75,25 @@ routes collide with this profile's), and an `API_BASE_URL` or
 fetch refuses a redirect from `https` to a non-`https` URL. The catch-all proxy to `DEFAULT_ACTIONS_RESULTS_URL` is off:
 unmatched paths answer `404` with `access.not_found`.
 
+Stable refusal codes of the `eventemper` profile:
+
+| Code | Status | Twirp `code` | When |
+|---|---|---|---|
+| `access.sign_in_required` | 401 | `unauthenticated` | no cache token, or one that fails verification |
+| `access.not_found` | 404 | `not_found` | no such upload, entry or path |
+| `request.malformed` | 400 | `malformed` | a body, query or block id the call cannot read |
+| `actions.cache_upload_incomplete` | 400 | `invalid_argument` | finalize of an upload whose blocks are missing |
+| `actions.cache_upload_in_progress` | 409 | `already_exists` | first-version reservation while that key is uploading |
+| `actions.cache_scope_read_only` | 403 | `permission_denied` | a save by a token with no write scope |
+
+A wrong HTTP method on a served path, or an unknown twirp method,
+answers `404` with `access.not_found` too (twirp body under `/twirp`),
+not a bare `405`.
+
+Internal failures (500, 503) keep the `{"statusCode", "message"}` body
+in both profiles. The `github` profile's refusal bodies are upstream's,
+unchanged.
+
 The three `CLEANUP_*_SCHEDULE` knobs are cron expressions and default
 to upstream's `nitro.config.ts` cron lines verbatim — `*/5 * * * *`
 for `cleanup:uploads`, `0 * * * *` for `cleanup:parts` +

@@ -8,18 +8,16 @@
 
 use std::sync::Once;
 
-use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::http::{HeaderMap, Request, header};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use jsonwebtoken::{Algorithm, Validation, dangerous::insecure_decode, decode, decode_header};
-use serde_json::json;
 
 use super::{AuthError, CacheScope, Claims, ScopeEntry};
 use crate::config::{AppConfig, GITHUB_ISSUER, TokenConfig};
-use crate::routes::errors::{codes, twirp_stable_error};
+use crate::routes::errors::{Refusal, Surface, refuse};
 use crate::state::AppState;
 
 /// Axum middleware enforcing a valid GitHub Actions bearer token.
@@ -194,20 +192,18 @@ fn parse_decimal(raw: &str) -> Option<i64> {
 /// stable code `access.sign_in_required`. The reason is logged, not
 /// sent, so a caller learns nothing about why its token failed.
 fn unauthorized_response(config: &AppConfig, err: &AuthError) -> Response {
-    if config.is_eventemper() {
+    let message = if config.is_eventemper() {
         tracing::info!(reason = %err, "refused cache token");
-        return twirp_stable_error(
-            StatusCode::UNAUTHORIZED,
-            "unauthenticated",
-            codes::SIGN_IN_REQUIRED,
-            "A valid cache token is required.",
-        );
-    }
-    let body = Json(json!({
-        "statusCode": 401,
-        "message": err.to_string(),
-    }));
-    (StatusCode::UNAUTHORIZED, body).into_response()
+        "A valid cache token is required.".to_owned()
+    } else {
+        err.to_string()
+    };
+    refuse(
+        config.service_profile,
+        Surface::Twirp,
+        Refusal::SignInRequired,
+        &message,
+    )
 }
 
 /// `std::sync::Once` plus a probe counter the tests read to assert the

@@ -51,23 +51,64 @@
 //! `usize::MAX`; pinned by `body_cap_zero_lets_oversized_through`
 //! in `tests/proxy.rs`).
 
+use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::response::Response;
 use futures::TryStreamExt;
 
-use crate::routes::errors::{codes, error_response, stable_error};
+use crate::config::ServiceProfile;
+use crate::routes::errors::{Refusal, Surface, error_response, refuse};
 use crate::state::AppState;
 
 /// Fallback of the `eventemper` profile, where the proxy is off: every
 /// unmatched path answers 404 `access.not_found` and nothing is
 /// forwarded anywhere.
 pub async fn not_found_fallback() -> Response {
-    stable_error(
-        StatusCode::NOT_FOUND,
-        codes::NOT_FOUND,
+    refuse(
+        ServiceProfile::Eventemper,
+        Surface::Rest,
+        Refusal::NotFound,
         "The service does not serve this path.",
+    )
+}
+
+/// Fallbacks of the twirp sub-router, attached before its auth layer
+/// so an unauthenticated caller still gets 401 first.
+///
+/// In the `eventemper` profile an unknown method name or a wrong HTTP
+/// method answers twirp's coded 404 (`access.not_found`), not the REST
+/// body of [`not_found_fallback`]. The `github` profile adds none: a
+/// wrong method keeps axum's bare 405 and an unknown name reaches the
+/// catch-all proxy, as before profiles existed.
+pub fn twirp_fallbacks(router: Router<AppState>, profile: ServiceProfile) -> Router<AppState> {
+    match profile {
+        ServiceProfile::Github => router,
+        ServiceProfile::Eventemper => router
+            .method_not_allowed_fallback(twirp_not_found_fallback)
+            .fallback(twirp_not_found_fallback),
+    }
+}
+
+async fn twirp_not_found_fallback() -> Response {
+    refuse(
+        ServiceProfile::Eventemper,
+        Surface::Twirp,
+        Refusal::NotFound,
+        "The service does not serve this method.",
+    )
+}
+
+/// Wrong HTTP method on a served path in the `eventemper` profile.
+/// The spec names no code for it, so it answers like a path the
+/// service does not serve, never axum's bare 405 with no code.
+pub async fn method_not_allowed_fallback() -> Response {
+    refuse(
+        ServiceProfile::Eventemper,
+        Surface::Rest,
+        Refusal::NotFound,
+        "The service does not serve this method on this path.",
     )
 }
 

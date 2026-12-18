@@ -46,26 +46,35 @@
 //!   `createError` emits a richer `{statusCode, statusMessage,
 //!   message, ...}` shape — but `actions/cache` only consumes the
 //!   status code, so the smaller body is benign.
+//!
+//! In the `eventemper` profile refusals answer `{code, message}` with
+//! the stable code (`access.not_found`, `request.malformed`), through
+//! `routes::errors::refuse`; 500 and 503 bodies are the same
+//! in both profiles.
 
 use std::io;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
+use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
-use base64::Engine;
 use futures::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::config::ServiceProfile;
 use crate::db::id::now_ms;
 use crate::merge::{self, LazyMergeOutcome, WaitMergeError};
-use crate::routes::errors::{bad_request, internal_error, not_found, service_unavailable_retry};
+use crate::routes::errors::{Refusal, Surface, internal_error, refuse, service_unavailable_retry};
 use crate::state::AppState;
 use crate::storage::{ByteStream, StorageAdapter, StorageError};
+
+mod block_id;
+use block_id::parse_chunk_index;
 
 /// Builds the unauthenticated blob sub-router.
 ///
@@ -97,10 +106,15 @@ struct UploadQuery {
 
 async fn upload_part(
     State(state): State<AppState>,
-    Path(upload_id): Path<i64>,
-    Query(query): Query<UploadQuery>,
+    upload_id: Result<Path<i64>, PathRejection>,
+    query: Result<Query<UploadQuery>, QueryRejection>,
     body: Body,
 ) -> Response {
+    let profile = state.config.service_profile;
+    let (upload_id, query) = match read_upload_target(profile, upload_id, query) {
+        Ok(target) => target,
+        Err(resp) => return resp,
+    };
     // `?comp=blocklist` is the Azure-protocol "commit" step — upstream
     // treats it as a no-op (commit happens in FinalizeCacheEntryUpload)
     // and returns 201 with a request-id header for
@@ -109,14 +123,14 @@ async fn upload_part(
         return blob_accepted();
     }
 
-    let chunk_index = match chunk_index_from_query(&query) {
+    let chunk_index = match chunk_index_from_query(profile, &query) {
         Ok(i) => i,
         Err(resp) => return resp,
     };
 
     let upload = match state.db.find_upload_by_id(upload_id).await {
         Ok(Some(u)) => u,
-        Ok(None) => return not_found("Upload not found"),
+        Ok(None) => return refuse_rest(profile, Refusal::NotFound, "Upload not found"),
         Err(e) => return internal_error(&e.to_string()),
     };
 
@@ -131,7 +145,7 @@ async fn upload_part(
     let object_name = format!("{}/parts/{}", upload.folder_name, chunk_index);
     let body_stream: ByteStream = body.into_data_stream().map_err(io::Error::other).boxed();
     if let Err(e) = state.storage.upload_stream(&object_name, body_stream).await {
-        return storage_error_to_response(&e);
+        return storage_error_to_response(profile, &e);
     }
 
     if let Err(e) = state
@@ -154,22 +168,70 @@ async fn upload_part(
 /// caller consumes this in one place so the size is irrelevant —
 /// boxing would trade a cheap move for a heap alloc.
 #[allow(clippy::result_large_err)]
-fn chunk_index_from_query(query: &UploadQuery) -> Result<u64, Response> {
+fn chunk_index_from_query(profile: ServiceProfile, query: &UploadQuery) -> Result<u64, Response> {
     match query.blockid.as_deref() {
         None | Some("") => Ok(0),
-        Some(b64) => {
-            parse_chunk_index(b64).ok_or_else(|| bad_request(&format!("Invalid block id: {b64}")))
-        }
+        Some(b64) => parse_chunk_index(b64).ok_or_else(|| {
+            refuse_rest(
+                profile,
+                Refusal::Malformed,
+                &format!("Invalid block id: {b64}"),
+            )
+        }),
     }
+}
+
+/// Unwraps the upload path's id and query, in the order axum ran the
+/// extractors before they were made fallible (path first).
+///
+/// `github` profile: axum's own rejection response, as before.
+/// `eventemper` profile: an id that does not parse names no upload the
+/// service made, so it is [`Refusal::NotFound`] (the address is the
+/// transfer's only credential: a malformed one is as unknown as a
+/// mistyped one); a query that does not parse is
+/// [`Refusal::Malformed`].
+#[allow(clippy::result_large_err)]
+fn read_upload_target(
+    profile: ServiceProfile,
+    upload_id: Result<Path<i64>, PathRejection>,
+    query: Result<Query<UploadQuery>, QueryRejection>,
+) -> Result<(i64, UploadQuery), Response> {
+    let eventemper = profile == ServiceProfile::Eventemper;
+    let upload_id = match upload_id {
+        Ok(Path(id)) => id,
+        Err(_) if eventemper => {
+            return Err(refuse_rest(profile, Refusal::NotFound, "Upload not found"));
+        }
+        Err(rej) => return Err(rej.into_response()),
+    };
+    match query {
+        Ok(Query(q)) => Ok((upload_id, q)),
+        Err(rej) if eventemper => Err(refuse_rest(
+            profile,
+            Refusal::Malformed,
+            &format!("Invalid query: {}", rej.body_text()),
+        )),
+        Err(rej) => Err(rej.into_response()),
+    }
+}
+
+fn refuse_rest(profile: ServiceProfile, refusal: Refusal, message: &str) -> Response {
+    refuse(profile, Surface::Rest, refusal, message)
 }
 
 pub(crate) async fn download(
     State(state): State<AppState>,
-    Path(cache_entry_id): Path<String>,
+    cache_entry_id: Result<Path<String>, PathRejection>,
 ) -> Response {
+    let profile = state.config.service_profile;
+    let cache_entry_id = match cache_entry_id {
+        Ok(Path(id)) => id,
+        Err(_) if profile == ServiceProfile::Eventemper => return entry_not_found(profile),
+        Err(rej) => return rej.into_response(),
+    };
     let location = match state.db.find_location_for_entry(&cache_entry_id).await {
         Ok(Some(l)) => l,
-        Ok(None) => return not_found("Cache file not found"),
+        Ok(None) => return entry_not_found(profile),
         Err(e) => return internal_error(&e.to_string()),
     };
 
@@ -185,7 +247,7 @@ pub(crate) async fn download(
     // would race the merge here; we treat it as a terminal cache miss
     // to avoid leaking a partial download.
     if location.parts_deleted_at.is_some() {
-        return not_found("Cache file not found");
+        return entry_not_found(profile);
     }
 
     // `partCount` is declared `INTEGER NOT NULL` in the schema and
@@ -200,6 +262,7 @@ pub(crate) async fn download(
     };
 
     if let Err(resp) = ensure_parts_exist(
+        profile,
         state.storage.as_ref(),
         &location.folder_name,
         expected_parts,
@@ -309,7 +372,7 @@ async fn wait_or_error(state: &AppState, location_id: &str, folder_name: &str) -
         Err(WaitMergeError::Reset) => {
             service_unavailable_retry("merger reset its flags; retry will re-claim")
         }
-        Err(WaitMergeError::LocationGone) => not_found("Cache file not found"),
+        Err(WaitMergeError::LocationGone) => entry_not_found(state.config.service_profile),
         Err(WaitMergeError::Db(e)) => internal_error(&e.to_string()),
         Err(WaitMergeError::Storage(e)) => internal_error(&e.to_string()),
     }
@@ -335,6 +398,7 @@ fn spawn_touch_last_downloaded(state: &AppState, location_id: &str) {
 /// truncating mid-stream.
 #[allow(clippy::result_large_err)]
 async fn ensure_parts_exist(
+    profile: ServiceProfile,
     adapter: &dyn StorageAdapter,
     folder_name: &str,
     expected_part_count: u64,
@@ -345,7 +409,7 @@ async fn ensure_parts_exist(
         .await
         .map_err(|e| internal_error(&e.to_string()))?;
     if actual < expected_part_count {
-        Err(not_found("Cache file not found"))
+        Err(entry_not_found(profile))
     } else {
         Ok(())
     }
@@ -400,11 +464,18 @@ fn blob_accepted() -> Response {
         .into_response()
 }
 
-fn storage_error_to_response(e: &StorageError) -> Response {
+/// 404 for a download address naming no servable entry.
+fn entry_not_found(profile: ServiceProfile) -> Response {
+    refuse_rest(profile, Refusal::NotFound, "Cache file not found")
+}
+
+fn storage_error_to_response(profile: ServiceProfile, e: &StorageError) -> Response {
     tracing::error!(error = %e, "storage adapter error in blob route");
     match e {
-        StorageError::ObjectNotFound(_) => not_found("Cache file not found"),
-        StorageError::InvalidObjectName { .. } => bad_request(&e.to_string()),
+        StorageError::ObjectNotFound(_) => entry_not_found(profile),
+        StorageError::InvalidObjectName { .. } => {
+            refuse_rest(profile, Refusal::Malformed, &e.to_string())
+        }
         // BucketUnavailable fails at startup, not during request handling —
         // but the match is exhaustive so we collapse it into the same 500
         // bucket as other backend-level failures. If it ever reaches here
@@ -412,110 +483,5 @@ fn storage_error_to_response(e: &StorageError) -> Response {
         StorageError::BucketUnavailable { .. } | StorageError::Backend(_) | StorageError::Io(_) => {
             internal_error(&e.to_string())
         }
-    }
-}
-
-/// Parses an Azure-blob blockid (base64 of a fixed-length buffer) into a
-/// chunk index. Mirrors upstream `getChunkIndexFromBlockId` in
-/// `routes/devstoreaccount1/upload/[uploadId].put.ts:54-70`.
-///
-/// - **64-byte buffer (docker buildx):** big-endian `u32` at offset 16.
-/// - **48-byte buffer (actions/cache):** UTF-8; first 36 bytes are a
-///   UUID, the remainder is a (zero-padded) decimal index.
-///
-/// Any other length, malformed base64, or a non-numeric tail yields
-/// `None` — the caller responds 400 per upstream parity.
-fn parse_chunk_index(b64: &str) -> Option<u64> {
-    let decoded = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-    match decoded.len() {
-        64 => {
-            let bytes: [u8; 4] = decoded.get(16..20)?.try_into().ok()?;
-            Some(u64::from(u32::from_be_bytes(bytes)))
-        }
-        48 => {
-            let s = std::str::from_utf8(&decoded).ok()?;
-            // `trim` tolerates whitespace padding — upstream's
-            // `Number.parseInt` does the same implicitly (stops at the
-            // first non-digit), so zero-padded and space-padded tails
-            // both resolve to the same index.
-            s.get(36..)?.trim().parse::<u64>().ok()
-        }
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
-mod tests {
-    use super::*;
-
-    fn blockid_48(index: u64) -> String {
-        // UUID (36 chars) + zero-padded decimal index (12 chars) = 48 bytes.
-        // Matches the layout actions/cache emits.
-        let uuid = "11111111-2222-3333-4444-555555555555";
-        let buf = format!("{uuid}{index:012}");
-        assert_eq!(buf.len(), 48);
-        base64::engine::general_purpose::STANDARD.encode(buf.as_bytes())
-    }
-
-    fn blockid_64(index: u32) -> String {
-        // 64-byte buffer with a big-endian u32 at offset 16;
-        // matches the layout docker buildx emits.
-        let mut buf = [0u8; 64];
-        buf[16..20].copy_from_slice(&index.to_be_bytes());
-        base64::engine::general_purpose::STANDARD.encode(buf)
-    }
-
-    #[test]
-    fn parse_48_byte_blockid_returns_decimal_index() {
-        assert_eq!(parse_chunk_index(&blockid_48(0)), Some(0));
-        assert_eq!(parse_chunk_index(&blockid_48(1)), Some(1));
-        assert_eq!(parse_chunk_index(&blockid_48(42)), Some(42));
-        assert_eq!(
-            parse_chunk_index(&blockid_48(999_999_999_999)),
-            Some(999_999_999_999)
-        );
-    }
-
-    #[test]
-    fn parse_64_byte_blockid_returns_big_endian_uint32() {
-        assert_eq!(parse_chunk_index(&blockid_64(0)), Some(0));
-        assert_eq!(parse_chunk_index(&blockid_64(1)), Some(1));
-        assert_eq!(
-            parse_chunk_index(&blockid_64(u32::MAX)),
-            Some(u64::from(u32::MAX))
-        );
-    }
-
-    #[test]
-    fn parse_rejects_invalid_base64() {
-        assert!(parse_chunk_index("%%% not base64 %%%").is_none());
-    }
-
-    #[test]
-    fn parse_rejects_wrong_length() {
-        // 32 bytes — decodes cleanly but is neither 48 nor 64.
-        let b64 = base64::engine::general_purpose::STANDARD.encode([0u8; 32]);
-        assert!(parse_chunk_index(&b64).is_none());
-    }
-
-    #[test]
-    fn parse_rejects_non_numeric_tail() {
-        let uuid = "11111111-2222-3333-4444-555555555555";
-        let buf = format!("{uuid}not-a-num---");
-        assert_eq!(buf.len(), 48);
-        let b64 = base64::engine::general_purpose::STANDARD.encode(buf.as_bytes());
-        assert!(parse_chunk_index(&b64).is_none());
-    }
-
-    #[test]
-    fn parse_tolerates_whitespace_padding() {
-        // Upstream's Number.parseInt stops at the first non-digit, so
-        // space-padded tails resolve to the same index as zero-padded.
-        let uuid = "11111111-2222-3333-4444-555555555555";
-        let buf = format!("{uuid}5           ");
-        assert_eq!(buf.len(), 48);
-        let b64 = base64::engine::general_purpose::STANDARD.encode(buf.as_bytes());
-        assert_eq!(parse_chunk_index(&b64), Some(5));
     }
 }

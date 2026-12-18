@@ -1,0 +1,235 @@
+//! Fixture for the refusal-body tests: an RS256 key with its JWKS, cache
+//! tokens minted like the forge's, a server on a random port, and the
+//! body-shape assertions.
+
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+use base64::Engine;
+use gha_cache_oxide::auth::{AuthError, JwkEntry, JwksCache, JwksFetcher};
+use gha_cache_oxide::config::{AppConfig, DbConfig, ServiceProfile, StorageConfig, TokenConfig};
+use gha_cache_oxide::db::{Db, SqliteDb};
+use gha_cache_oxide::state::AppState;
+use gha_cache_oxide::storage::FilesystemAdapter;
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use reqwest::StatusCode;
+use rsa::pkcs1::EncodeRsaPrivateKey;
+use rsa::{PrivateKey, traits::PublicKeyParts};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+pub const ISSUER: &str = "https://forge.example/api/v1/actions/cache";
+pub const AUDIENCE: &str = "https://cache.example";
+pub const KID: &str = "refusal-test";
+pub const TWIRP: &str = "/twirp/github.actions.results.api.v1.CacheService";
+
+// --- Key fixture and token minting ---------------------------------------
+
+struct KeyFixture {
+    private_pem: String,
+    jwk: JwkEntry,
+}
+
+fn key() -> &'static KeyFixture {
+    static KEY: OnceLock<KeyFixture> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut rng = rand::rng();
+        let private = PrivateKey::new(&mut rng, 2048).unwrap();
+        let public = private.to_public_key();
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        KeyFixture {
+            private_pem: private
+                .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
+                .unwrap()
+                .to_string(),
+            jwk: JwkEntry {
+                kid: KID.into(),
+                n: b64.encode(public.n_bytes()),
+                e: b64.encode(public.e_bytes()),
+            },
+        }
+    })
+}
+
+struct StaticFetcher;
+
+#[async_trait::async_trait]
+impl JwksFetcher for StaticFetcher {
+    async fn fetch(&self) -> Result<Vec<JwkEntry>, AuthError> {
+        Ok(vec![key().jwk.clone()])
+    }
+}
+
+/// A cache token as the forge mints it, with the given `ac` scopes.
+fn cache_token(scopes: &Value) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = json!({
+        "iss": ISSUER,
+        "aud": AUDIENCE,
+        "iat": now,
+        "nbf": now,
+        "exp": now + 300,
+        "jti": "refusal-jti",
+        "task_id": "7",
+        "repository_id": "42",
+        "ac": serde_json::to_string(scopes).unwrap(),
+    });
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(KID.into());
+    let key = EncodingKey::from_rsa_pem(key().private_pem.as_bytes()).unwrap();
+    encode(&header, &claims, &key).unwrap()
+}
+
+pub fn write_token() -> String {
+    cache_token(&json!([{"Scope": "refs/heads/main", "Permission": 3}]))
+}
+
+pub fn read_only_token() -> String {
+    cache_token(&json!([{"Scope": "refs/heads/main", "Permission": 1}]))
+}
+
+// --- Server harness ------------------------------------------------------
+
+pub struct Server {
+    pub base: String,
+    pub http: reqwest::Client,
+    _tmp: TempDir,
+}
+
+pub async fn serve(profile: ServiceProfile) -> Server {
+    let tmp = TempDir::new().unwrap();
+    let db = SqliteDb::connect_in_memory().await.unwrap();
+    db.migrate().await.unwrap();
+    let db: Arc<dyn Db> = Arc::new(db);
+    let storage = Arc::new(FilesystemAdapter::new(tmp.path()).unwrap());
+    let jwks = Arc::new(JwksCache::new(Arc::new(StaticFetcher)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let defaults = AppConfig::test_defaults(
+        StorageConfig::Filesystem {
+            path: tmp.path().to_path_buf(),
+        },
+        DbConfig::Sqlite {
+            path: PathBuf::from(":memory:"),
+        },
+    );
+    let config = match profile {
+        // The github profile keeps the fixture defaults
+        // (`SKIP_TOKEN_VALIDATION=true`), as the other github-profile
+        // integration tests do.
+        ServiceProfile::Github => AppConfig {
+            api_base_url: base.parse().unwrap(),
+            ..defaults
+        },
+        ServiceProfile::Eventemper => AppConfig {
+            service_profile: ServiceProfile::Eventemper,
+            skip_token_validation: false,
+            api_base_url: base.parse().unwrap(),
+            token: TokenConfig {
+                issuer: ISSUER.into(),
+                jwks_url: format!("{ISSUER}/jwks").parse().unwrap(),
+                audience: Some(AUDIENCE.into()),
+            },
+            ..defaults
+        },
+    };
+    let app = gha_cache_oxide::build_app(AppState::new(db, storage, jwks, config));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Server {
+        base,
+        http: reqwest::Client::new(),
+        _tmp: tmp,
+    }
+}
+
+impl Server {
+    pub async fn twirp(&self, method: &str, token: Option<&str>, body: &str) -> reqwest::Response {
+        let mut req = self
+            .http
+            .post(format!("{}{TWIRP}/{method}", self.base))
+            .header("content-type", "application/json")
+            .body(body.to_owned());
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        req.send().await.unwrap()
+    }
+
+    /// Any method on any path, with an optional bearer token.
+    pub async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        token: Option<&str>,
+    ) -> reqwest::Response {
+        let mut req = self.http.request(method, format!("{}{path}", self.base));
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        req.send().await.unwrap()
+    }
+
+    pub async fn put(&self, path: &str) -> reqwest::Response {
+        self.http
+            .put(format!("{}{path}", self.base))
+            .body("chunk")
+            .send()
+            .await
+            .unwrap()
+    }
+
+    pub async fn get(&self, path: &str) -> reqwest::Response {
+        self.http
+            .get(format!("{}{path}", self.base))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// Reserves `key`/`v1` and returns the upload path of the
+    /// `signed_upload_url`.
+    pub async fn reserve(&self, token: &str, key: &str) -> String {
+        let resp = self
+            .twirp(
+                "CreateCacheEntry",
+                Some(token),
+                &json!({"key": key, "version": "v1"}).to_string(),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        let url = body["signed_upload_url"].as_str().unwrap();
+        url.strip_prefix(&self.base).unwrap().to_owned()
+    }
+}
+
+// --- Assertions ----------------------------------------------------------
+
+/// The twirp refusal shape: exactly `code`, `msg` and `error_code`.
+pub async fn assert_twirp(resp: reqwest::Response, status: StatusCode, twirp: &str, stable: &str) {
+    assert_eq!(resp.status(), status);
+    let body: Value = resp.json().await.unwrap();
+    let obj = body.as_object().unwrap();
+    assert_eq!(obj.len(), 3, "unexpected fields in {body}");
+    assert_eq!(body["code"], twirp, "{body}");
+    assert_eq!(body["error_code"], stable, "{body}");
+    assert!(!body["msg"].as_str().unwrap().is_empty(), "{body}");
+}
+
+/// The v1 / transfer refusal shape: exactly `code` and `message`.
+pub async fn assert_rest(resp: reqwest::Response, status: StatusCode, stable: &str) {
+    assert_eq!(resp.status(), status);
+    let body: Value = resp.json().await.unwrap();
+    let obj = body.as_object().unwrap();
+    assert_eq!(obj.len(), 2, "unexpected fields in {body}");
+    assert_eq!(body["code"], stable, "{body}");
+    assert!(!body["message"].as_str().unwrap().is_empty(), "{body}");
+}
+
+pub async fn assert_bytes(resp: reqwest::Response, status: StatusCode, expected: &str) {
+    assert_eq!(resp.status(), status);
+    assert_eq!(resp.text().await.unwrap(), expected);
+}
