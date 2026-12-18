@@ -44,11 +44,11 @@ Minimum required to boot:
 
 | Var | Example | Notes |
 |---|---|---|
-| `API_BASE_URL` | `http://localhost:3000` | Base URL the server advertises to clients in signed URLs. |
+| `API_BASE_URL` | `http://localhost:3000` | Base URL the server advertises to clients in signed URLs. With `TRANSFER_PORT` set it names the transfer listener. |
 | `STORAGE_DRIVER` | `filesystem`, `s3`, `gcs` | Required. Each driver unlocks its own set of vars (e.g. `STORAGE_FILESYSTEM_PATH`, `STORAGE_S3_BUCKET`). |
 | `DB_DRIVER` | `sqlite`, `postgres`, `mysql` | Required. Each driver unlocks its own set of vars (e.g. `DB_SQLITE_PATH`, `DB_POSTGRES_URL`). |
 
-Optional knobs with defaults: `PORT` (3000), `LOG_FORMAT` (`text`/`json`, default `text`), `CACHE_CLEANUP_OLDER_THAN_DAYS` (90), `CACHE_CLEANUP_UNUSED_OLDER_THAN_DAYS` (unset), `CACHE_MAX_REPO_SIZE_GB` (unset), `DISABLE_CLEANUP_JOBS`, `CLEANUP_UPLOADS_SCHEDULE` (`*/5 * * * *`), `CLEANUP_HOURLY_SCHEDULE` (`0 * * * *`), `CLEANUP_DAILY_SCHEDULE` (`0 0 * * *`), `ENABLE_DIRECT_DOWNLOADS`, `SKIP_TOKEN_VALIDATION`, `MANAGEMENT_API_KEY`, `DEFAULT_ACTIONS_RESULTS_URL` (default `https://results-receiver.actions.githubusercontent.com`), `PROXY_MAX_REQUEST_BODY_BYTES` (default 16 MiB = `16777216`).
+Optional knobs with defaults: `PORT` (3000), `TRANSFER_PORT` and `TLS_CERT_FILE` / `TLS_KEY_FILE` (unset; see [Listeners and TLS](#listeners-and-tls)), `LOG_FORMAT` (`text`/`json`, default `text`), `CACHE_CLEANUP_OLDER_THAN_DAYS` (90), `CACHE_CLEANUP_UNUSED_OLDER_THAN_DAYS` (unset), `CACHE_MAX_REPO_SIZE_GB` (unset), `DISABLE_CLEANUP_JOBS`, `CLEANUP_UPLOADS_SCHEDULE` (`*/5 * * * *`), `CLEANUP_HOURLY_SCHEDULE` (`0 * * * *`), `CLEANUP_DAILY_SCHEDULE` (`0 0 * * *`), `ENABLE_DIRECT_DOWNLOADS`, `SKIP_TOKEN_VALIDATION`, `MANAGEMENT_API_KEY`, `DEFAULT_ACTIONS_RESULTS_URL` (default `https://results-receiver.actions.githubusercontent.com`), `PROXY_MAX_REQUEST_BODY_BYTES` (default 16 MiB = `16777216`).
 
 ### Service profile and cache-token verification
 
@@ -144,6 +144,30 @@ not a bare `405`.
 Internal failures (500, 503) keep the `{"statusCode", "message"}` body
 in both profiles. The `github` profile's refusal bodies are upstream's,
 unchanged.
+
+### Listeners and TLS
+
+Neither is an upstream knob; both work in every profile.
+
+| Var | Default | Notes |
+|---|---|---|
+| `TRANSFER_PORT` | unset | Port of a second listener that serves only the transfer paths (upload `PUT /devstoreaccount1/upload/<id>` and `/upload/<id>`, download `GET /download/<id>`, which is also the first version's `archiveLocation`) plus `/health`. The protocol listener on `PORT` then answers those paths `404` and serves everything else (twirp, `_apis/artifactcache`, management, `/health`, `/metrics`); the transfer listener answers every other path `404` and proxies nothing (in the `github` profile the protocol listener still proxies the paths it does not serve, the transfer paths excepted). Must differ from `PORT`. |
+| `TLS_CERT_FILE` | unset | PEM certificate chain, leaf first. Set together with `TLS_KEY_FILE`, or neither; one alone fails startup. |
+| `TLS_KEY_FILE` | unset | PEM private key of the leaf (PKCS#8, PKCS#1 or SEC1). |
+
+Transfer addresses are always built on `API_BASE_URL`, so with
+`TRANSFER_PORT` set it must name the transfer listener as clients reach
+it (e.g. `https://cache.example:8444` with `PORT=8443`,
+`TRANSFER_PORT=8444`); the service does not rewrite it. With
+`TLS_CERT_FILE` and `TLS_KEY_FILE` set every listener speaks HTTPS only
+(TLS 1.2 and 1.3 on rustls's `aws-lc-rs` provider, ALPN `h2` and
+`http/1.1`), and `API_BASE_URL` must then be `https`, loopback hosts
+included; an `http` one fails startup naming `API_BASE_URL`. The files are
+read once, at startup, before the database is opened or a port is
+bound: an unreadable file, one holding no certificate or key, or a key
+that does not belong to the leaf certificate fails startup naming the
+variable. Rotating the certificate takes a restart. A shutdown signal
+stops both listeners together and waits for their in-flight requests.
 
 The three `CLEANUP_*_SCHEDULE` knobs are cron expressions and default
 to upstream's `nitro.config.ts` cron lines verbatim — `*/5 * * * *`

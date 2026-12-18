@@ -47,6 +47,12 @@ pub enum ConfigError {
         reason: &'static str,
     },
 
+    #[error("{set} is set but {missing} is not: set both or neither")]
+    Unpaired {
+        set: &'static str,
+        missing: &'static str,
+    },
+
     #[error(
         "DB_MYSQL_URL is mutually exclusive with DB_MYSQL_{{HOST,PORT,USER,PASSWORD,DATABASE}}; set exactly one form"
     )]

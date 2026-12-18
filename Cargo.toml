@@ -23,6 +23,11 @@ path = "src/lib.rs"
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
+# Serves the protocol and transfer listeners, plain or over native TLS
+# (TLS_CERT_FILE / TLS_KEY_FILE). `tls-rustls-no-provider`: the rustls
+# config is built in `server::tls` on aws-lc-rs, the provider the HTTP
+# stack (reqwest, object_store) already uses.
+axum-server = { version = "0.9.2", features = ["tls-rustls-no-provider"] }
 base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -34,6 +39,7 @@ jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 object_store = { version = "0.14", features = ["aws", "gcp"] }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -54,6 +60,7 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 criterion = { version = "0.8", features = ["async_tokio"] }
 proptest = "1"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rsa = "0.10"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

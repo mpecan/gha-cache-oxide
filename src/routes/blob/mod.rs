@@ -91,6 +91,19 @@ use crate::storage::{ByteStream, StorageAdapter, StorageError};
 mod block_id;
 mod upload;
 
+/// Canonical upload path (`CreateCacheEntry`'s `signed_upload_url`).
+const UPLOAD_PATH: &str = "/devstoreaccount1/upload/{upload_id}";
+/// Un-prefixed upload alias (issue #74).
+const UPLOAD_ALIAS_PATH: &str = "/upload/{upload_id}";
+/// Download path (`signed_download_url`, and the first version's
+/// `archiveLocation`).
+const DOWNLOAD_PATH: &str = "/download/{cache_entry_id}";
+
+/// Every path [`router`] serves: the transfer paths. With
+/// `TRANSFER_PORT` set they are served on the transfer listener only,
+/// and the protocol listener answers them 404 (`server::routers`).
+pub(crate) const TRANSFER_PATHS: [&str; 3] = [UPLOAD_PATH, UPLOAD_ALIAS_PATH, DOWNLOAD_PATH];
+
 /// Builds the unauthenticated blob sub-router.
 ///
 /// The caller is expected to `.merge(...)` this into the main router so
@@ -106,7 +119,7 @@ pub(crate) fn router(profile: ServiceProfile) -> Router<AppState> {
         ServiceProfile::Eventemper => put(upload::upload_part_by_token),
     };
     Router::new()
-        .route("/devstoreaccount1/upload/{upload_id}", upload.clone())
+        .route(UPLOAD_PATH, upload.clone())
         // Issue #74: upstream registers the same handler at the
         // un-prefixed path too (`routes/upload/[uploadId].put.ts:1`
         // re-exports the canonical handler). Real `actions/cache`
@@ -114,8 +127,8 @@ pub(crate) fn router(profile: ServiceProfile) -> Router<AppState> {
         // we return from `CreateCacheEntry`, but the alias exists
         // for tools (and a handful of upstream tests) that bypass
         // the mock-Azure prefix.
-        .route("/upload/{upload_id}", upload)
-        .route("/download/{cache_entry_id}", get(download))
+        .route(UPLOAD_ALIAS_PATH, upload)
+        .route(DOWNLOAD_PATH, get(download))
 }
 
 pub(super) fn refuse_rest(profile: ServiceProfile, refusal: Refusal, message: &str) -> Response {

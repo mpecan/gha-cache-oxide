@@ -25,6 +25,14 @@ services:
       DB_SQLITE_PATH: /var/lib/gha-cache/cache.db
       # Structured logs play nicely with `docker compose logs | jq`.
       LOG_FORMAT: json
+      # Optional: serve the transfer paths (uploads, downloads) on their
+      # own listener, and/or terminate TLS natively on every listener
+      # (README §"Listeners and TLS"). With TRANSFER_PORT set,
+      # API_BASE_URL must name the transfer listener, and the port needs
+      # publishing above (e.g. "3001:3001").
+      # TRANSFER_PORT: "3001"
+      # TLS_CERT_FILE: /etc/gha-cache/tls/cert.pem
+      # TLS_KEY_FILE: /etc/gha-cache/tls/key.pem
     volumes:
       - cache-data:/var/lib/gha-cache
 

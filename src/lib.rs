@@ -12,13 +12,12 @@ pub mod error;
 pub mod merge;
 pub mod metrics;
 pub mod routes;
+pub mod server;
 pub mod state;
 pub mod storage;
 pub mod tasks;
 
 use axum::Router;
-use axum::routing::get;
-use tower_http::trace::TraceLayer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::{SubscriberInitExt, TryInitError};
 use tracing_subscriber::{EnvFilter, Registry, fmt};
@@ -63,68 +62,17 @@ pub async fn run_startup_sweep(db: &dyn Db, now_ms: i64) -> Result<u64, sqlx::Er
     Ok(cleared)
 }
 
-/// Builds the HTTP router. Call this from both the binary and tests so the
-/// routing surface cannot drift between them.
+/// Builds the HTTP router serving every path on one listener.
+///
+/// This is the router without `TRANSFER_PORT`. Call this from both the binary and tests so the
+/// routing surface cannot drift between them. With a transfer listener
+/// use [`server::build_protocol_app`] and [`server::build_transfer_app`]
+/// (or [`server::build_listener_apps`], which picks by config).
 ///
 /// Wires the tower-http `TraceLayer` at the top so every request emits a span
 /// with method/uri; the layer's default response hook logs status and latency.
 pub fn build_app(state: AppState) -> Router {
-    let twirp = routes::twirp::router(state.clone());
-    // Blob routes (upload PUT / download GET) deliberately skip the
-    // OIDC middleware: the `upload_id` / `cache_entry_id` in the URL is
-    // the capability, matching upstream's routing topology.
-    let blob = routes::blob::router(state.config.service_profile);
-    let management = routes::management::router(state.clone());
-    // oRPC `_rpc` wire-format adapter (issue #77 part 2). Mounted at
-    // upstream's `/management-api/_rpc` base path so the upstream
-    // TypeScript SDK works unchanged. `X-Api-Key` middleware is
-    // applied inside the sub-router (different from the management
-    // REST surface's Bearer auth).
-    let management_rpc = routes::management::rpc::router(state.clone());
-    // Forgejo runner v1 cache dialect: mounted only when its shared
-    // secret is configured, so v2-only deployments expose nothing new.
-    // The `eventemper` profile refuses the secret at startup and serves
-    // the same paths on the cache token instead (`routes::cache_v1`).
-    let forgejo = (state.config.forgejo_cache_secret.is_some() && !state.config.is_eventemper())
-        .then(|| routes::forgejo::router(state.clone()));
-    let mut app = Router::new()
-        .route("/health", get(routes::health::handler))
-        .nest("/twirp/github.actions.results.api.v1.CacheService", twirp)
-        .nest("/management", management)
-        .nest("/management-api/_rpc", management_rpc)
-        .merge(blob);
-    if state.config.is_eventemper() {
-        app = app.nest(
-            routes::cache_v1::BASE_PATH,
-            routes::cache_v1::router(state.clone()),
-        );
-    }
-    if let Some(forgejo) = forgejo {
-        // `/metrics` only exports Forgejo counters today, so it is
-        // mounted with the dialect. Unauthenticated, like most scrape
-        // endpoints: expose the port to the cluster, not the internet.
-        app = app
-            .nest(routes::forgejo::BASE_PATH, forgejo)
-            .route("/metrics", get(metrics::handler));
-    }
-    // Catch-all proxy to `DEFAULT_ACTIONS_RESULTS_URL` (issue #24,
-    // ports upstream `routes/[...path].ts`). Runs only for requests
-    // that don't match any explicit route above. The `eventemper`
-    // profile exposes no proxy to another service (Eventemper spec,
-    // `TransferAddresses`): unmatched paths answer 404 there.
-    // A wrong HTTP method on a served path gets the same coded 404
-    // there; set last so it reaches every nested and merged route
-    // (the twirp routes carry their own, inside their auth layer).
-    let app = if state.config.is_eventemper() {
-        app.fallback(routes::proxy::not_found_fallback)
-            .method_not_allowed_fallback(routes::proxy::method_not_allowed_fallback)
-    } else {
-        app.fallback(routes::proxy::fallback)
-    };
-    // The span names the route template, not the URI: transfer paths
-    // carry credentials (see `routes::trace_span`).
-    app.layer(TraceLayer::new_for_http().make_span_with(routes::trace_span::request_span))
-        .with_state(state)
+    server::routers::build(state, server::routers::TransferPaths::Here)
 }
 
 /// Initialises the global tracing subscriber.

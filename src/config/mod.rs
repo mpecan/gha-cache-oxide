@@ -8,6 +8,7 @@
 pub mod db;
 mod env;
 pub mod error;
+mod listen;
 mod profile;
 pub mod secret;
 pub mod storage;
@@ -22,6 +23,7 @@ mod profile_env_tests;
 
 pub use db::{DbConfig, MysqlConfig, PostgresConfig};
 pub use error::ConfigError;
+pub use listen::TlsFiles;
 pub use profile::{GITHUB_ISSUER, GITHUB_JWKS_URL, ServiceProfile, TokenConfig};
 pub use secret::Secret;
 pub use storage::StorageConfig;
@@ -39,8 +41,23 @@ pub struct AppConfig {
     /// How protocol-call bearer tokens are verified (`TOKEN_ISSUER`,
     /// `TOKEN_JWKS_URL`, `TOKEN_AUDIENCE`). See [`TokenConfig`].
     pub token: TokenConfig,
+    /// Base URL every transfer address (`signed_upload_url`,
+    /// `signed_download_url`, v1 `archiveLocation`) is built on. With
+    /// `TRANSFER_PORT` set it must name the transfer listener.
     pub api_base_url: Url,
+    /// Protocol listener port (`PORT`, default 3000): twirp, v1,
+    /// management, health and metrics, plus the transfer paths unless
+    /// `transfer_port` is set.
     pub port: u16,
+    /// Optional transfer listener port (`TRANSFER_PORT`). When set, a
+    /// second listener serves only the transfer paths (upload `PUT`,
+    /// download `GET`, which is also the v1 archive address) and
+    /// `/health`, and the protocol listener stops serving them. Not an
+    /// upstream knob.
+    pub transfer_port: Option<u16>,
+    /// Native TLS on every listener (`TLS_CERT_FILE` + `TLS_KEY_FILE`,
+    /// both or neither). `None` serves plain HTTP. Not an upstream knob.
+    pub tls: Option<TlsFiles>,
     pub log_format: LogFormat,
     pub cache_cleanup_older_than_days: u32,
     /// Opt-in expiry for entries that were **never** downloaded
@@ -126,11 +143,14 @@ impl AppConfig {
     /// produced it so operators can fix the misconfiguration directly.
     pub fn from_env() -> Result<Self, ConfigError> {
         let service_profile = profile::parse_service_profile()?;
+        let port = parse_port()?;
         let config = Self {
             service_profile,
             token: profile::parse_token_config(service_profile)?,
             api_base_url: env::required_url("API_BASE_URL")?,
-            port: parse_port()?,
+            port,
+            transfer_port: listen::parse_transfer_port(port)?,
+            tls: listen::parse_tls_files()?,
             log_format: parse_log_format()?,
             cache_cleanup_older_than_days: env::u32_or_default(
                 "CACHE_CLEANUP_OLDER_THAN_DAYS",
@@ -164,6 +184,7 @@ impl AppConfig {
             storage: StorageConfig::from_env()?,
             database: DbConfig::from_env()?,
         };
+        listen::check_tls_base_url(config.tls.as_ref(), &config.api_base_url)?;
         profile::validate_profile(&profile::ProfileInputs {
             profile: config.service_profile,
             api_base_url: &config.api_base_url,

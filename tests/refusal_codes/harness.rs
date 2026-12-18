@@ -51,7 +51,8 @@ fn key() -> &'static KeyFixture {
     })
 }
 
-struct StaticFetcher;
+/// Serves the fixture key as the key set.
+pub struct StaticFetcher;
 
 #[async_trait::async_trait]
 impl JwksFetcher for StaticFetcher {

@@ -52,6 +52,8 @@ impl AppConfig {
                 .parse()
                 .expect("hardcoded valid URL literal"),
             port: 0,
+            transfer_port: None,
+            tls: None,
             log_format: LogFormat::Text,
             cache_cleanup_older_than_days: 90,
             cache_cleanup_unused_older_than_days: None,

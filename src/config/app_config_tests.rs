@@ -14,6 +14,9 @@ pub(super) fn minimal_env() -> Vec<(&'static str, Option<&'static str>)> {
     vec![
         ("API_BASE_URL", Some("http://localhost:3000")),
         ("PORT", None),
+        ("TRANSFER_PORT", None),
+        ("TLS_CERT_FILE", None),
+        ("TLS_KEY_FILE", None),
         ("LOG_FORMAT", None),
         ("CACHE_CLEANUP_OLDER_THAN_DAYS", None),
         ("CACHE_CLEANUP_UNUSED_OLDER_THAN_DAYS", None),
