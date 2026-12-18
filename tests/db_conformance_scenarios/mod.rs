@@ -42,105 +42,6 @@ const fn scoped_coord(scope: &str) -> CacheEntryCoord<'_> {
     }
 }
 
-/// End-to-end upload lifecycle: `create_upload` → `find_upload_by_id`
-/// → `find_upload_by_coord` → started/finished counters diverge as
-/// rounds of increments land → `delete_upload` removes the row.
-/// Rolls the full set of `Db::*_upload*` helpers into one scenario
-/// so a failing driver can't hide behind partial coverage.
-pub async fn upload_lifecycle_round_trip(db: &dyn Db) {
-    let id = new_upload_id();
-    let coord = scoped_coord("scn-upload-lifecycle");
-    let inserted = db
-        .create_upload(NewUpload {
-            id,
-            coord,
-            folder_name: "fldr-1",
-            created_at_ms: 1_700_000_000_000,
-        })
-        .await
-        .unwrap();
-    assert_eq!(inserted.id, id);
-    assert_eq!(inserted.started_part_upload_count, 0);
-    assert_eq!(inserted.finished_part_upload_count, 0);
-    assert!(inserted.last_part_uploaded_at.is_none());
-
-    let fetched = db.find_upload_by_id(id).await.unwrap().unwrap();
-    assert_eq!(fetched.id, id);
-    assert_eq!(fetched.folder_name, "fldr-1");
-
-    let by_coord = db
-        .find_upload_by_coord(coord, false)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(by_coord.id, id);
-
-    db.increment_upload_started(id).await.unwrap();
-    db.increment_upload_started(id).await.unwrap();
-    db.increment_upload_finished(id, 1_700_000_500_000)
-        .await
-        .unwrap();
-
-    let after = db.find_upload_by_id(id).await.unwrap().unwrap();
-    assert_eq!(after.started_part_upload_count, 2);
-    assert_eq!(after.finished_part_upload_count, 1);
-    assert_eq!(after.last_part_uploaded_at, Some(1_700_000_500_000));
-
-    db.delete_upload(id).await.unwrap();
-    assert!(db.find_upload_by_id(id).await.unwrap().is_none());
-}
-
-/// `find_upload_by_coord`'s `WHERE` clause must discriminate on all
-/// four fields independently. Flipping any one to a value not in the
-/// DB must miss, even when the other three match.
-pub async fn find_upload_by_coord_discriminates_each_field(db: &dyn Db) {
-    let id = new_upload_id();
-    let base = CacheEntryCoord {
-        key: "K",
-        version: "V",
-        scope: "scn-upload-discrim",
-        repo_id: "R",
-    };
-    db.create_upload(NewUpload {
-        id,
-        coord: base,
-        folder_name: "f",
-        created_at_ms: 0,
-    })
-    .await
-    .unwrap();
-
-    for (label, c) in [
-        ("wrong key", CacheEntryCoord { key: "X", ..base }),
-        (
-            "wrong version",
-            CacheEntryCoord {
-                version: "X",
-                ..base
-            },
-        ),
-        ("wrong scope", CacheEntryCoord { scope: "X", ..base }),
-        (
-            "wrong repo_id",
-            CacheEntryCoord {
-                repo_id: "X",
-                ..base
-            },
-        ),
-    ] {
-        assert!(
-            db.find_upload_by_coord(c, false).await.unwrap().is_none(),
-            "should miss on {label}"
-        );
-    }
-    assert!(
-        db.find_upload_by_coord(base, false)
-            .await
-            .unwrap()
-            .is_some()
-    );
-}
-
 /// Seeds a `storage_locations` + `cache_entries` pair and reads the
 /// location back via `find_location_for_entry`, which joins on
 /// `cache_entries.locationId`. Covers `insert_storage_location_tx`
@@ -454,6 +355,7 @@ pub async fn finalize_transaction_full_commit_shape(db: &dyn Db) {
         coord,
         folder_name: "folder-old",
         created_at_ms: 500,
+        task_id: None,
     })
     .await
     .unwrap();

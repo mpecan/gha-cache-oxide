@@ -1,8 +1,10 @@
 //! Identifier generators for DB rows.
 //!
-//! Storage locations and cache entries use UUID v4 (text). Uploads use
-//! a 10-digit decimal integer — mirror of upstream `generateNumberId`
-//! (`nanoid('0123456789', 10)` in `lib/helpers.ts`).
+//! Storage locations and cache entries use UUID v4 (text, 122 random
+//! bits). Uploads use a 10-digit decimal integer — mirror of upstream
+//! `generateNumberId` (`nanoid('0123456789', 10)` in `lib/helpers.ts`),
+//! about 33 bits — plus a 128-bit transfer token the `eventemper`
+//! profile puts in the upload address instead.
 
 use rand::RngExt;
 
@@ -21,6 +23,18 @@ pub fn new_uuid() -> String {
 #[must_use]
 pub fn new_upload_id() -> i64 {
     rand::rng().random_range(0_i64..=9_999_999_999_i64)
+}
+
+/// Returns a new upload transfer token: 128 bits from the thread-local
+/// CSPRNG (`rand::rng()`, a `ChaCha` generator seeded from the OS), as
+/// 32 lowercase hex characters.
+///
+/// The `eventemper` profile names it in the upload address, which is
+/// the transfer's only credential (Eventemper spec, `TransferAddresses`:
+/// "at least 122 random bits").
+#[must_use]
+pub fn new_transfer_token() -> String {
+    format!("{:032x}", rand::rng().random::<u128>())
 }
 
 /// Current time as milliseconds since the `UNIX` epoch.
@@ -60,6 +74,21 @@ mod tests {
             assert!(id >= 0, "id {id} negative");
             assert!(id <= 9_999_999_999, "id {id} above 10-digit range");
         }
+    }
+
+    #[test]
+    fn transfer_token_is_32_lowercase_hex_and_distinct() {
+        let a = new_transfer_token();
+        let b = new_transfer_token();
+        for t in [&a, &b] {
+            assert_eq!(t.len(), 32, "{t}");
+            assert!(
+                t.chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+                "{t}"
+            );
+        }
+        assert_ne!(a, b);
     }
 
     #[test]

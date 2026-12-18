@@ -47,6 +47,23 @@
 //!   message, ...}` shape — but `actions/cache` only consumes the
 //!   status code, so the smaller body is benign.
 //!
+//! # Transfer addresses (Eventemper spec, `TransferAddresses`)
+//!
+//! - Upload: the `github` profile names the numeric upload id (about 33
+//!   bits, upstream's); the `eventemper` profile names a 128-bit
+//!   transfer token instead and bounds the address's life (see
+//!   `blob::upload`).
+//! - Download: `/download/{cache_entry_id}` names the cache entry's id,
+//!   a UUID v4 (122 random bits, `db::id::new_uuid`) in both profiles.
+//!   Saving again under the same key, version and scope keeps the
+//!   entry's id and repoints it at the new storage location, deleting
+//!   the old one: the address handed out before the save then serves
+//!   the replacement archive, never the replaced one, and stops
+//!   working once the entry is removed (by the cleanup passes, the
+//!   management API, or the download path's purge of a broken entry).
+//!   It is not otherwise time-bounded; the spec bounds the life of
+//!   upload addresses only.
+//!
 //! In the `eventemper` profile refusals answer `{code, message}` with
 //! the stable code (`access.not_found`, `request.malformed`), through
 //! `routes::errors::refuse`; 500 and 503 bodies are the same
@@ -57,14 +74,12 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::rejection::{PathRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use futures::{StreamExt, TryStreamExt};
-use serde::Deserialize;
-use uuid::Uuid;
 
 use crate::config::ServiceProfile;
 use crate::db::id::now_ms;
@@ -74,7 +89,7 @@ use crate::state::AppState;
 use crate::storage::{ByteStream, StorageAdapter, StorageError};
 
 mod block_id;
-use block_id::parse_chunk_index;
+mod upload;
 
 /// Builds the unauthenticated blob sub-router.
 ///
@@ -82,9 +97,16 @@ use block_id::parse_chunk_index;
 /// the routes live at the app root (`/devstoreaccount1/...`,
 /// `/download/...`) — that's what `CreateCacheEntry` and
 /// `GetCacheEntryDownloadURL` advertise in their `signed_*_url` fields.
-pub(crate) fn router() -> Router<AppState> {
+/// The upload paths name the numeric upload id in the `github` profile
+/// and the upload's transfer token in the `eventemper` profile (see
+/// `blob::upload`).
+pub(crate) fn router(profile: ServiceProfile) -> Router<AppState> {
+    let upload = match profile {
+        ServiceProfile::Github => put(upload::upload_part),
+        ServiceProfile::Eventemper => put(upload::upload_part_by_token),
+    };
     Router::new()
-        .route("/devstoreaccount1/upload/{upload_id}", put(upload_part))
+        .route("/devstoreaccount1/upload/{upload_id}", upload.clone())
         // Issue #74: upstream registers the same handler at the
         // un-prefixed path too (`routes/upload/[uploadId].put.ts:1`
         // re-exports the canonical handler). Real `actions/cache`
@@ -92,130 +114,11 @@ pub(crate) fn router() -> Router<AppState> {
         // we return from `CreateCacheEntry`, but the alias exists
         // for tools (and a handful of upstream tests) that bypass
         // the mock-Azure prefix.
-        .route("/upload/{upload_id}", put(upload_part))
+        .route("/upload/{upload_id}", upload)
         .route("/download/{cache_entry_id}", get(download))
 }
 
-#[derive(Debug, Deserialize)]
-struct UploadQuery {
-    #[serde(default)]
-    comp: Option<String>,
-    #[serde(default)]
-    blockid: Option<String>,
-}
-
-async fn upload_part(
-    State(state): State<AppState>,
-    upload_id: Result<Path<i64>, PathRejection>,
-    query: Result<Query<UploadQuery>, QueryRejection>,
-    body: Body,
-) -> Response {
-    let profile = state.config.service_profile;
-    let (upload_id, query) = match read_upload_target(profile, upload_id, query) {
-        Ok(target) => target,
-        Err(resp) => return resp,
-    };
-    // `?comp=blocklist` is the Azure-protocol "commit" step — upstream
-    // treats it as a no-op (commit happens in FinalizeCacheEntryUpload)
-    // and returns 201 with a request-id header for
-    // tonistiigi/go-actions-cache compatibility.
-    if query.comp.as_deref() == Some("blocklist") {
-        return blob_accepted();
-    }
-
-    let chunk_index = match chunk_index_from_query(profile, &query) {
-        Ok(i) => i,
-        Err(resp) => return resp,
-    };
-
-    let upload = match state.db.find_upload_by_id(upload_id).await {
-        Ok(Some(u)) => u,
-        Ok(None) => return refuse_rest(profile, Refusal::NotFound, "Upload not found"),
-        Err(e) => return internal_error(&e.to_string()),
-    };
-
-    // Increment started → stream body to storage → increment finished
-    // mirrors `lib/storage.ts#uploadPart` (lines 86-106). The two
-    // counters diverge briefly while the body is in flight; that's what
-    // `complete_upload` checks on finalize (started == finished).
-    if let Err(e) = state.db.increment_upload_started(upload_id).await {
-        return internal_error(&e.to_string());
-    }
-
-    let object_name = format!("{}/parts/{}", upload.folder_name, chunk_index);
-    let body_stream: ByteStream = body.into_data_stream().map_err(io::Error::other).boxed();
-    if let Err(e) = state.storage.upload_stream(&object_name, body_stream).await {
-        return storage_error_to_response(profile, &e);
-    }
-
-    if let Err(e) = state
-        .db
-        .increment_upload_finished(upload_id, now_ms())
-        .await
-    {
-        return internal_error(&e.to_string());
-    }
-
-    blob_accepted()
-}
-
-/// Resolves the chunk index from the query string, matching upstream
-/// `routes/devstoreaccount1/upload/[uploadId].put.ts:29-36`: a missing
-/// or empty `blockid` means "upload smaller than one chunk" (index 0),
-/// anything present must decode to a valid index or we 400.
-///
-/// `Response` is large enough (~128 B) to trip `result_large_err`; the
-/// caller consumes this in one place so the size is irrelevant —
-/// boxing would trade a cheap move for a heap alloc.
-#[allow(clippy::result_large_err)]
-fn chunk_index_from_query(profile: ServiceProfile, query: &UploadQuery) -> Result<u64, Response> {
-    match query.blockid.as_deref() {
-        None | Some("") => Ok(0),
-        Some(b64) => parse_chunk_index(b64).ok_or_else(|| {
-            refuse_rest(
-                profile,
-                Refusal::Malformed,
-                &format!("Invalid block id: {b64}"),
-            )
-        }),
-    }
-}
-
-/// Unwraps the upload path's id and query, in the order axum ran the
-/// extractors before they were made fallible (path first).
-///
-/// `github` profile: axum's own rejection response, as before.
-/// `eventemper` profile: an id that does not parse names no upload the
-/// service made, so it is [`Refusal::NotFound`] (the address is the
-/// transfer's only credential: a malformed one is as unknown as a
-/// mistyped one); a query that does not parse is
-/// [`Refusal::Malformed`].
-#[allow(clippy::result_large_err)]
-fn read_upload_target(
-    profile: ServiceProfile,
-    upload_id: Result<Path<i64>, PathRejection>,
-    query: Result<Query<UploadQuery>, QueryRejection>,
-) -> Result<(i64, UploadQuery), Response> {
-    let eventemper = profile == ServiceProfile::Eventemper;
-    let upload_id = match upload_id {
-        Ok(Path(id)) => id,
-        Err(_) if eventemper => {
-            return Err(refuse_rest(profile, Refusal::NotFound, "Upload not found"));
-        }
-        Err(rej) => return Err(rej.into_response()),
-    };
-    match query {
-        Ok(Query(q)) => Ok((upload_id, q)),
-        Err(rej) if eventemper => Err(refuse_rest(
-            profile,
-            Refusal::Malformed,
-            &format!("Invalid query: {}", rej.body_text()),
-        )),
-        Err(rej) => Err(rej.into_response()),
-    }
-}
-
-fn refuse_rest(profile: ServiceProfile, refusal: Refusal, message: &str) -> Response {
+pub(super) fn refuse_rest(profile: ServiceProfile, refusal: Refusal, message: &str) -> Response {
     refuse(profile, Surface::Rest, refusal, message)
 }
 
@@ -449,27 +352,12 @@ fn octet_stream_response(stream: ByteStream) -> Response {
         .into_response()
 }
 
-/// 201 Created with `x-ms-request-id` — the response shape expected by
-/// both `actions/cache` and `tonistiigi/go-actions-cache`. Upstream
-/// `routes/devstoreaccount1/upload/[uploadId].put.ts:22-26,49-51`.
-fn blob_accepted() -> Response {
-    let request_id = Uuid::new_v4().to_string();
-    (
-        StatusCode::CREATED,
-        [(
-            header::HeaderName::from_static("x-ms-request-id"),
-            request_id,
-        )],
-    )
-        .into_response()
-}
-
 /// 404 for a download address naming no servable entry.
 fn entry_not_found(profile: ServiceProfile) -> Response {
     refuse_rest(profile, Refusal::NotFound, "Cache file not found")
 }
 
-fn storage_error_to_response(profile: ServiceProfile, e: &StorageError) -> Response {
+pub(super) fn storage_error_to_response(profile: ServiceProfile, e: &StorageError) -> Response {
     tracing::error!(error = %e, "storage adapter error in blob route");
     match e {
         StorageError::ObjectNotFound(_) => entry_not_found(profile),

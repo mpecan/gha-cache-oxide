@@ -60,8 +60,14 @@ impl JwksFetcher for StaticFetcher {
     }
 }
 
-/// A cache token as the forge mints it, with the given `ac` scopes.
+/// A cache token as the forge mints it, with the given `ac` scopes,
+/// for task 7.
 pub fn cache_token(scopes: &Value) -> String {
+    cache_token_for_task(scopes, "7")
+}
+
+/// [`cache_token`] for the given `task_id` (decimal text).
+pub fn cache_token_for_task(scopes: &Value, task_id: &str) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -73,7 +79,7 @@ pub fn cache_token(scopes: &Value) -> String {
         "nbf": now,
         "exp": now + 300,
         "jti": "refusal-jti",
-        "task_id": "7",
+        "task_id": task_id,
         "repository_id": "42",
         "ac": serde_json::to_string(scopes).unwrap(),
     });
@@ -96,10 +102,21 @@ pub fn read_only_token() -> String {
 pub struct Server {
     pub base: String,
     pub http: reqwest::Client,
+    /// Not every test binary that includes the harness reads it.
+    #[allow(dead_code)]
+    pub db: Arc<dyn Db>,
     _tmp: TempDir,
 }
 
 pub async fn serve(profile: ServiceProfile) -> Server {
+    serve_with(profile, |c| c).await
+}
+
+/// [`serve`], with `tweak` applied to the profile's config last.
+pub async fn serve_with(
+    profile: ServiceProfile,
+    tweak: impl FnOnce(AppConfig) -> AppConfig,
+) -> Server {
     let tmp = TempDir::new().unwrap();
     let db = SqliteDb::connect_in_memory().await.unwrap();
     db.migrate().await.unwrap();
@@ -136,11 +153,12 @@ pub async fn serve(profile: ServiceProfile) -> Server {
             ..defaults
         },
     };
-    let app = gha_cache_oxide::build_app(AppState::new(db, storage, jwks, config));
+    let app = gha_cache_oxide::build_app(AppState::new(db.clone(), storage, jwks, tweak(config)));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         base,
         http: reqwest::Client::new(),
+        db,
         _tmp: tmp,
     }
 }

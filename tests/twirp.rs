@@ -102,6 +102,7 @@ async fn create_cache_entry_with_inflight_upload_returns_ok_false() {
         coord,
         folder_name: &id.to_string(),
         created_at_ms: 0,
+        task_id: None,
     })
     .await
     .unwrap();
@@ -185,6 +186,7 @@ async fn seed_finalize_upload(
         coord,
         folder_name: &folder,
         created_at_ms: 0,
+        task_id: None,
     })
     .await
     .unwrap();

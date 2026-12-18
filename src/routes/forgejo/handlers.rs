@@ -206,6 +206,7 @@ pub(super) async fn reserve(
         },
         folder_name: &folder,
         created_at_ms: now_ms(),
+        task_id: None,
     };
     match state.db.create_upload(upload).await {
         Ok(u) => Json(json!({ "cacheId": u.id })).into_response(),

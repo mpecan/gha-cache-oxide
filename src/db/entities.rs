@@ -101,6 +101,16 @@ pub struct Upload {
     pub finished_part_upload_count: i64,
     #[sqlx(rename = "startedPartUploadCount")]
     pub started_part_upload_count: i64,
+    /// The unguessable id the `eventemper` profile names in the upload
+    /// address (128 random bits as 32 lowercase hex characters). Minted
+    /// by [`Db::create_upload`](super::Db::create_upload) for every new
+    /// row; `None` only on rows reserved before migration 0003.
+    #[sqlx(rename = "transferToken")]
+    pub transfer_token: Option<String>,
+    /// The `task_id` of the task that reserved the upload. `None` in
+    /// the `github` profile.
+    #[sqlx(rename = "taskId")]
+    pub task_id: Option<i64>,
 }
 
 /// Coordinates identifying a cache entry: `(key, version, scope, repo_id)`.
@@ -130,6 +140,9 @@ pub struct NewUpload<'a> {
     pub coord: CacheEntryCoord<'a>,
     pub folder_name: &'a str,
     pub created_at_ms: i64,
+    /// The reserving task's `task_id` (`eventemper` profile); `None`
+    /// binds the upload to no task (`github` profile, Forgejo dialect).
+    pub task_id: Option<i64>,
 }
 
 /// Classifies how a `cache_entries` row was matched.

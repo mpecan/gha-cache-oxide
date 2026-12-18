@@ -73,7 +73,7 @@ pub fn build_app(state: AppState) -> Router {
     // Blob routes (upload PUT / download GET) deliberately skip the
     // OIDC middleware: the `upload_id` / `cache_entry_id` in the URL is
     // the capability, matching upstream's routing topology.
-    let blob = routes::blob::router();
+    let blob = routes::blob::router(state.config.service_profile);
     let management = routes::management::router(state.clone());
     // oRPC `_rpc` wire-format adapter (issue #77 part 2). Mounted at
     // upstream's `/management-api/_rpc` base path so the upstream
@@ -116,7 +116,10 @@ pub fn build_app(state: AppState) -> Router {
     } else {
         app.fallback(routes::proxy::fallback)
     };
-    app.layer(TraceLayer::new_for_http()).with_state(state)
+    // The span names the route template, not the URI: transfer paths
+    // carry credentials (see `routes::trace_span`).
+    app.layer(TraceLayer::new_for_http().make_span_with(routes::trace_span::request_span))
+        .with_state(state)
 }
 
 /// Initialises the global tracing subscriber.

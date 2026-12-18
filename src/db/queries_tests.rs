@@ -29,6 +29,7 @@ fn new_upload(id: i64, folder: &str) -> NewUpload<'_> {
         coord: coord(),
         folder_name: folder,
         created_at_ms: 1_700_000_000_000,
+        task_id: None,
     }
 }
 
@@ -69,6 +70,7 @@ async fn find_upload_by_coord_matches_scope_and_repo() {
         },
         folder_name: "f-a",
         created_at_ms: 0,
+        task_id: None,
     })
     .await
     .unwrap();
@@ -82,6 +84,7 @@ async fn find_upload_by_coord_matches_scope_and_repo() {
         },
         folder_name: "f-b",
         created_at_ms: 0,
+        task_id: None,
     })
     .await
     .unwrap();
@@ -329,6 +332,7 @@ async fn empty_string_coords_round_trip() {
         coord: empty,
         folder_name: "fldr",
         created_at_ms: 0,
+        task_id: None,
     })
     .await
     .unwrap();
@@ -358,6 +362,7 @@ async fn find_upload_by_coord_discriminates_each_column() {
         coord: base,
         folder_name: "f",
         created_at_ms: 0,
+        task_id: None,
     })
     .await
     .unwrap();

@@ -54,10 +54,12 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{CacheScope, ScopeEntry, require_github_token};
 use crate::cache::{
     CompleteUploadError, CompleteUploadParams, MAX_STORAGE_PROBES, complete_upload,
-    probe_storage_for_entry, purge_broken_entry,
+    probe_storage_for_entry, purge_broken_entry, upload_under_way,
 };
 use crate::config::ServiceProfile;
-use crate::db::entities::{CacheEntry, CacheEntryCoord, MatchRequest, MatchRules, NewUpload};
+use crate::db::entities::{
+    CacheEntry, CacheEntryCoord, MatchRequest, MatchRules, NewUpload, Upload,
+};
 use crate::db::id::{new_upload_id, now_ms};
 use crate::routes::errors::{Refusal, Surface, internal_error, refuse};
 use crate::routes::proxy::twirp_fallbacks;
@@ -149,9 +151,17 @@ async fn create_cache_entry(
     };
 
     let case_sensitive = match_rules(profile).case_sensitive();
-    match state.db.find_upload_by_coord(coord, case_sensitive).await {
-        Ok(Some(_)) => return Json(OkFalse { ok: false }).into_response(),
-        Ok(None) => {}
+    match upload_under_way(
+        &*state.db,
+        state.storage.as_ref(),
+        coord,
+        case_sensitive,
+        state.config.upload_bound(),
+    )
+    .await
+    {
+        Ok(true) => return Json(OkFalse { ok: false }).into_response(),
+        Ok(false) => {}
         Err(e) => return internal_error(&e.to_string()),
     }
 
@@ -162,16 +172,20 @@ async fn create_cache_entry(
         coord,
         folder_name: &folder,
         created_at_ms: now_ms(),
+        // `None` in the `github` profile, which has no task.
+        task_id: scope.task_id,
     };
     let upload = match state.db.create_upload(new_upload).await {
         Ok(u) => u,
         Err(e) => return internal_error(&e.to_string()),
     };
 
+    let Some(address_id) = upload_address_id(profile, &upload) else {
+        return internal_error("upload row has no transfer token");
+    };
     let url = format!(
-        "{}/devstoreaccount1/upload/{}",
+        "{}/devstoreaccount1/upload/{address_id}",
         trim_slash(state.config.api_base_url.as_str()),
-        upload.id
     );
     Json(CreateEntryOk {
         ok: true,
@@ -212,6 +226,10 @@ async fn finalize_cache_entry_upload(
             coord,
             now_ms: now_ms(),
             case_sensitive: match_rules(profile).case_sensitive(),
+            // Only the reserving task finalises (`eventemper`); the
+            // `github` profile carries no task, so checks none.
+            bound_task: scope.task_id,
+            upload_ttl: state.config.upload_bound(),
         },
     )
     .await
@@ -423,6 +441,20 @@ fn scopes_by_permission_desc(scopes: &[ScopeEntry]) -> Vec<String> {
     let mut out: Vec<&ScopeEntry> = scopes.iter().collect();
     out.sort_by_key(|s| std::cmp::Reverse(s.permission));
     out.into_iter().map(|s| s.scope.clone()).collect()
+}
+
+/// The id `signed_upload_url` names (Eventemper spec,
+/// `TransferAddresses`):
+///
+/// - `github`: the numeric upload id, as upstream does.
+/// - `eventemper`: the row's 128-bit transfer token, since the address
+///   is the transfer's only credential and the numeric id has about 33
+///   bits. `None` if the row has none, which `create_upload` rules out.
+fn upload_address_id(profile: ServiceProfile, upload: &Upload) -> Option<String> {
+    match profile {
+        ServiceProfile::Github => Some(upload.id.to_string()),
+        ServiceProfile::Eventemper => upload.transfer_token.clone(),
+    }
 }
 
 fn trim_slash(url: &str) -> &str {

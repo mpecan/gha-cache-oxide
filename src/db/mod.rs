@@ -100,6 +100,10 @@ pub trait Db: Send + Sync {
 
     /// Inserts a new `uploads` row and returns the fully-populated entity.
     ///
+    /// Mints the row's `transferToken` (see
+    /// [`id::new_transfer_token`]): every reservation gets one, whatever
+    /// the profile, so the token is never caller-chosen.
+    ///
     /// # Errors
     /// Returns `sqlx::Error` on insert or read-back failure.
     async fn create_upload(&self, u: NewUpload<'_>) -> Result<Upload, sqlx::Error>;
@@ -109,6 +113,17 @@ pub trait Db: Send + Sync {
     /// # Errors
     /// Returns `sqlx::Error` on query failure.
     async fn find_upload_by_id(&self, id: i64) -> Result<Option<Upload>, sqlx::Error>;
+
+    /// Reads a row from `uploads` by its `transferToken`, compared byte
+    /// for byte on every driver. Backs the `eventemper` profile's upload
+    /// address, which names the token instead of the numeric id.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on query failure.
+    async fn find_upload_by_transfer_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<Upload>, sqlx::Error>;
 
     /// Reads a row from `uploads` matching the given coordinates.
     ///
@@ -125,11 +140,29 @@ pub trait Db: Send + Sync {
         case_sensitive: bool,
     ) -> Result<Option<Upload>, sqlx::Error>;
 
+    /// Reads the row from `uploads` at the given coordinates that task
+    /// `task_id` reserved, compared as [`Db::find_upload_by_coord`]
+    /// compares. Matrix siblings may each hold a row at one coordinate
+    /// (reservation is check-then-insert); this picks the caller's own,
+    /// never a sibling's (Eventemper spec, `TheCacheTokenCarriesTheScope`).
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on query failure.
+    async fn find_upload_by_coord_and_task(
+        &self,
+        coord: CacheEntryCoord<'_>,
+        case_sensitive: bool,
+        task_id: i64,
+    ) -> Result<Option<Upload>, sqlx::Error>;
+
     /// Increments `startedPartUploadCount` for the given upload by one.
+    /// Returns `false` when the row is gone (finalised or reaped): the
+    /// caller must then not write the block, whose folder may already
+    /// back a committed entry.
     ///
     /// # Errors
     /// Returns `sqlx::Error` on update failure.
-    async fn increment_upload_started(&self, id: i64) -> Result<(), sqlx::Error>;
+    async fn increment_upload_started(&self, id: i64) -> Result<bool, sqlx::Error>;
 
     /// Increments `finishedPartUploadCount` and sets `lastPartUploadedAt`.
     ///

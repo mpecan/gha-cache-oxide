@@ -143,6 +143,7 @@ mod tests {
             },
             folder_name: folder,
             created_at_ms,
+            task_id: None,
         })
         .await
         .unwrap();

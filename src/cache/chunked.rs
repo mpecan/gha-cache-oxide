@@ -190,6 +190,7 @@ pub async fn complete_chunked_upload(
         part_count,
         now_ms,
         case_sensitive: false,
+        require_settled: false,
     };
     let outcome = commit_upload_tx(db, upload, spec).await?;
     let CommitTxOutcome::Committed {

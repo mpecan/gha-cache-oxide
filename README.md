@@ -58,6 +58,7 @@ Optional knobs with defaults: `PORT` (3000), `LOG_FORMAT` (`text`/`json`, defaul
 | `TOKEN_ISSUER` | `https://token.actions.githubusercontent.com` (github) | Required `iss` of the bearer token; when it overrides GitHub's issuer, a token without `iss` is refused. Required in the `eventemper` profile: the forge's cache-token issuer, `<forge URL>/api/v1/actions/cache`. |
 | `TOKEN_JWKS_URL` | `https://token.actions.githubusercontent.com/.well-known/jwks` (github) | Key set the token's `kid` is resolved against. Required in the `eventemper` profile: `<forge URL>/api/v1/actions/cache/jwks`. |
 | `TOKEN_AUDIENCE` | unset (github: `aud` not checked, as upstream) | Required `aud` of the token, compared exactly; when set in the `github` profile it is enforced there too, and a token without `aud` is refused. Required in the `eventemper` profile: the forge's `cache_service_url` as configured, without a final `/`. |
+| `UPLOAD_TTL_SECONDS` | `3600` | `eventemper` profile: how long an unfinalised upload's address accepts blocks, counted from the reservation and checked on every request, so it holds before `cleanup:uploads` removes the row. At least 1. No effect in the `github` profile. |
 
 In the `eventemper` profile every protocol call's token is verified
 (RS256 by `kid`; `iss`, `aud`, `exp` and `nbf` must all be present and
@@ -88,6 +89,21 @@ key exactly, then as a prefix, then each restore key exactly and as a
 prefix; the newest entry wins a try. Keys compare as written, letter
 case kept, on every database driver. Saving again under a key and
 version the scope holds replaces the entry.
+
+Transfer addresses in the `eventemper` profile are the transfer's only
+credential, so each names an id with at least 122 random bits.
+`signed_upload_url` names a 128-bit token minted for the reservation,
+not the numeric upload id (about 33 bits, which the `github` profile
+keeps, as upstream); a numeric id answers `404` `access.not_found`. An
+upload address stops working once its upload is finalised and once it
+is `UPLOAD_TTL_SECONDS` old, the block-list commit included. Every
+upload is bound to the reserving token's `task_id`: another task, a
+matrix sibling of the same repository and scope included, cannot
+finalise it (`404` `access.not_found`). `signed_download_url` names
+the cache entry's id, a UUID v4 (122 random bits) in both profiles;
+saving again keeps the entry's id, so an address handed out earlier
+serves the replacement archive, and it stops working once the entry is
+removed.
 
 Stable refusal codes of the `eventemper` profile:
 

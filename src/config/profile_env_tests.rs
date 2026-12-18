@@ -189,3 +189,36 @@ fn refusal_message_names_var_and_profile() {
     assert!(msg.contains("SKIP_TOKEN_VALIDATION"), "{msg}");
     assert!(msg.contains("SERVICE_PROFILE=eventemper"), "{msg}");
 }
+
+#[test]
+fn upload_ttl_defaults_to_an_hour_and_parses_custom() {
+    with_env(&eventemper_env(), || {
+        assert_eq!(
+            AppConfig::from_env().unwrap().upload_ttl,
+            std::time::Duration::from_secs(3600)
+        );
+    });
+    let mut env = eventemper_env();
+    set(&mut env, "UPLOAD_TTL_SECONDS", Some("90"));
+    with_env(&env, || {
+        assert_eq!(
+            AppConfig::from_env().unwrap().upload_ttl,
+            std::time::Duration::from_secs(90)
+        );
+    });
+}
+
+#[test]
+fn upload_ttl_rejects_zero_and_garbage() {
+    for bad in ["0", "1h", "-5"] {
+        let mut env = eventemper_env();
+        set(&mut env, "UPLOAD_TTL_SECONDS", Some(bad));
+        match expect_err(&env) {
+            ConfigError::Invalid {
+                var: "UPLOAD_TTL_SECONDS",
+                ..
+            } => {}
+            other => panic!("{bad}: expected UPLOAD_TTL_SECONDS error, got {other:?}"),
+        }
+    }
+}

@@ -134,6 +134,7 @@ async fn strict_save(
         coord,
         folder_name: &folder,
         created_at_ms: now_ms,
+        task_id: None,
     })
     .await
     .unwrap();
@@ -170,6 +171,40 @@ async fn strict_location(db: &dyn Db, key: &str, scope: &str) -> Option<String> 
         .map(|m| m.entry.location_id)
 }
 
+/// A reservation in progress for one spelling is not the other's.
+async fn reservation_keeps_case(db: &dyn Db, lower_scope: &str, upper_scope: &str) {
+    let coord = |key, scope| CacheEntryCoord {
+        key,
+        version: "v1",
+        scope,
+        repo_id: "r",
+    };
+    let pending = new_upload_id();
+    db.create_upload(NewUpload {
+        id: pending,
+        coord: coord("Linux-Deps", lower_scope),
+        folder_name: "folder-pending",
+        created_at_ms: 150,
+        task_id: None,
+    })
+    .await
+    .unwrap();
+    for (key, scope) in [
+        ("linux-deps", lower_scope),
+        ("LINUX-DEPS", lower_scope),
+        ("Linux-Deps", upper_scope),
+    ] {
+        assert!(
+            db.find_upload_by_coord(coord(key, scope), true)
+                .await
+                .unwrap()
+                .is_none(),
+            "{key} in {scope} must not find the Linux-Deps reservation",
+        );
+    }
+    assert!(db.delete_upload(pending).await.unwrap());
+}
+
 /// The save path keeps letter case too: a reservation, and the entry a
 /// save replaces, must carry the key and scope byte for byte. Keys or
 /// scopes that differ only in case (`linux-deps` / `Linux-Deps`,
@@ -188,30 +223,7 @@ pub async fn strict_save_keeps_key_and_scope_case(db: &dyn Db) {
     let (lower, replaced) = strict_save(db, coord("linux-deps", lower_scope), 100).await;
     assert_eq!(replaced, None);
 
-    // A reservation in progress for one spelling is not the other's.
-    let pending = new_upload_id();
-    db.create_upload(NewUpload {
-        id: pending,
-        coord: coord("Linux-Deps", lower_scope),
-        folder_name: "folder-pending",
-        created_at_ms: 150,
-    })
-    .await
-    .unwrap();
-    for (key, scope) in [
-        ("linux-deps", lower_scope),
-        ("LINUX-DEPS", lower_scope),
-        ("Linux-Deps", upper_scope),
-    ] {
-        assert!(
-            db.find_upload_by_coord(coord(key, scope), true)
-                .await
-                .unwrap()
-                .is_none(),
-            "{key} in {scope} must not find the Linux-Deps reservation",
-        );
-    }
-    assert!(db.delete_upload(pending).await.unwrap());
+    reservation_keeps_case(db, lower_scope, upper_scope).await;
 
     let (upper_key, replaced) = strict_save(db, coord("Linux-Deps", lower_scope), 200).await;
     assert_eq!(replaced, None, "Linux-Deps must not replace linux-deps");

@@ -28,6 +28,7 @@ use super::entities::{
     CacheEntry, CacheEntryCoord, CacheEntryFilter, MergeState, NewUpload, RepoUsage,
     StorageLocation, Upload,
 };
+use super::id::new_transfer_token;
 use super::{Db, DbError, DbTx, ScopeQuery, escape_like_pattern};
 
 /// Match upstream's `connectionLimit: 10` for `MySQL` — same parity
@@ -96,8 +97,9 @@ impl Db for MysqlDb {
 
     async fn create_upload(&self, u: NewUpload<'_>) -> Result<Upload, sqlx::Error> {
         sqlx::query(
-            "INSERT INTO uploads (id, `key`, version, scope, `repoId`, `createdAt`, `folderName`) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO uploads \
+             (id, `key`, version, scope, `repoId`, `createdAt`, `folderName`, `transferToken`, `taskId`) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(u.id)
         .bind(u.coord.key)
@@ -106,6 +108,8 @@ impl Db for MysqlDb {
         .bind(u.coord.repo_id)
         .bind(u.created_at_ms)
         .bind(u.folder_name)
+        .bind(new_transfer_token())
+        .bind(u.task_id)
         .execute(&self.pool)
         .await?;
 
@@ -117,6 +121,16 @@ impl Db for MysqlDb {
     async fn find_upload_by_id(&self, id: i64) -> Result<Option<Upload>, sqlx::Error> {
         sqlx::query_as("SELECT * FROM uploads WHERE id = ?")
             .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    async fn find_upload_by_transfer_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<Upload>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM uploads WHERE `transferToken` = ?")
+            .bind(token)
             .fetch_optional(&self.pool)
             .await
     }
@@ -149,14 +163,47 @@ impl Db for MysqlDb {
         query.fetch_optional(&self.pool).await
     }
 
-    async fn increment_upload_started(&self, id: i64) -> Result<(), sqlx::Error> {
-        sqlx::query(
+    async fn find_upload_by_coord_and_task(
+        &self,
+        coord: CacheEntryCoord<'_>,
+        case_sensitive: bool,
+        task_id: i64,
+    ) -> Result<Option<Upload>, sqlx::Error> {
+        macro_rules! select_task_upload {
+            () => {
+                "SELECT * FROM uploads WHERE `key` = ? AND version = ? AND scope = ? \
+                 AND `repoId` = ? AND `taskId` = ?"
+            };
+        }
+        let sql = if case_sensitive {
+            concat!(select_task_upload!(), bytewise_key_scope!(""))
+        } else {
+            select_task_upload!()
+        };
+        let query = sqlx::query_as(sql)
+            .bind(coord.key)
+            .bind(coord.version)
+            .bind(coord.scope)
+            .bind(coord.repo_id)
+            .bind(task_id);
+        let query = if case_sensitive {
+            query.bind(coord.key).bind(coord.scope)
+        } else {
+            query
+        };
+        query.fetch_optional(&self.pool).await
+    }
+
+    async fn increment_upload_started(&self, id: i64) -> Result<bool, sqlx::Error> {
+        // The counter always changes, so a live row counts 1 whether
+        // the server reports matched or changed rows.
+        let done = sqlx::query(
             "UPDATE uploads SET `startedPartUploadCount` = `startedPartUploadCount` + 1 WHERE id = ?",
         )
         .bind(id)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(done.rows_affected() == 1)
     }
 
     async fn increment_upload_finished(&self, id: i64, now_ms: i64) -> Result<(), sqlx::Error> {

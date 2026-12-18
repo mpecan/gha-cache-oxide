@@ -15,6 +15,7 @@ use super::entities::{
     CacheEntry, CacheEntryCoord, CacheEntryFilter, MergeState, NewUpload, RepoUsage,
     StorageLocation, Upload,
 };
+use super::id::new_transfer_token;
 use super::{Db, DbError, DbTx, ScopeQuery, escape_like_pattern};
 
 /// SQLite-backed [`Db`]. Wraps an `sqlx::SqlitePool`.
@@ -80,8 +81,9 @@ impl Db for SqliteDb {
 
     async fn create_upload(&self, u: NewUpload<'_>) -> Result<Upload, sqlx::Error> {
         sqlx::query(
-            "INSERT INTO uploads (id, key, version, scope, repoId, createdAt, folderName) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO uploads \
+             (id, key, version, scope, repoId, createdAt, folderName, transferToken, taskId) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(u.id)
         .bind(u.coord.key)
@@ -90,6 +92,8 @@ impl Db for SqliteDb {
         .bind(u.coord.repo_id)
         .bind(u.created_at_ms)
         .bind(u.folder_name)
+        .bind(new_transfer_token())
+        .bind(u.task_id)
         .execute(&self.pool)
         .await?;
 
@@ -101,6 +105,16 @@ impl Db for SqliteDb {
     async fn find_upload_by_id(&self, id: i64) -> Result<Option<Upload>, sqlx::Error> {
         sqlx::query_as("SELECT * FROM uploads WHERE id = ?")
             .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    async fn find_upload_by_transfer_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<Upload>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM uploads WHERE transferToken = ?")
+            .bind(token)
             .fetch_optional(&self.pool)
             .await
     }
@@ -122,14 +136,34 @@ impl Db for SqliteDb {
         .await
     }
 
-    async fn increment_upload_started(&self, id: i64) -> Result<(), sqlx::Error> {
-        sqlx::query(
+    async fn find_upload_by_coord_and_task(
+        &self,
+        coord: CacheEntryCoord<'_>,
+        // `=` already compares byte for byte here.
+        _case_sensitive: bool,
+        task_id: i64,
+    ) -> Result<Option<Upload>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT * FROM uploads \
+             WHERE key = ? AND version = ? AND scope = ? AND repoId = ? AND taskId = ?",
+        )
+        .bind(coord.key)
+        .bind(coord.version)
+        .bind(coord.scope)
+        .bind(coord.repo_id)
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn increment_upload_started(&self, id: i64) -> Result<bool, sqlx::Error> {
+        let done = sqlx::query(
             "UPDATE uploads SET startedPartUploadCount = startedPartUploadCount + 1 WHERE id = ?",
         )
         .bind(id)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(done.rows_affected() == 1)
     }
 
     async fn increment_upload_finished(&self, id: i64, now_ms: i64) -> Result<(), sqlx::Error> {

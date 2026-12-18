@@ -93,6 +93,22 @@ pub trait DbTx: Send {
     /// Returns `sqlx::Error` on delete failure.
     async fn delete_upload(&mut self, id: i64) -> Result<bool, sqlx::Error>;
 
+    /// Deletes an `uploads` row only if no block is in flight and the
+    /// part count is still the one the caller validated:
+    /// `startedPartUploadCount = finishedPartUploadCount = part_count`.
+    /// Returns `true` iff the row was deleted. The finalize path uses it
+    /// as its claim, so a block admitted after validation (its
+    /// `startedPartUploadCount` bump landed first) stops the commit
+    /// instead of overwriting a part of the committed entry.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on delete failure.
+    async fn delete_settled_upload(
+        &mut self,
+        id: i64,
+        part_count: i64,
+    ) -> Result<bool, sqlx::Error>;
+
     /// Deletes an `uploads` row only if the staleness predicate the
     /// background `cleanup:uploads` task uses still holds at delete
     /// time — `createdAt < cutoff_ms` AND

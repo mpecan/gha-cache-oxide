@@ -122,6 +122,22 @@ impl DbTx for PostgresTx<'_> {
         Ok(done.rows_affected() == 1)
     }
 
+    async fn delete_settled_upload(
+        &mut self,
+        id: i64,
+        part_count: i64,
+    ) -> Result<bool, sqlx::Error> {
+        let done = sqlx::query(
+            "DELETE FROM uploads WHERE id = $1 AND \"startedPartUploadCount\" = $2 AND \"finishedPartUploadCount\" = $3",
+        )
+        .bind(id)
+        .bind(part_count)
+        .bind(part_count)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     async fn delete_upload_if_stale(
         &mut self,
         id: i64,
