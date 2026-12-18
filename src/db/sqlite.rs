@@ -202,6 +202,14 @@ impl Db for SqliteDb {
         Ok(done.rows_affected() == 1)
     }
 
+    async fn claim_upload_chunk(
+        &self,
+        id: i64,
+        claim: super::ChunkClaim,
+    ) -> Result<bool, sqlx::Error> {
+        super::chunk_claims::sqlite(&self.pool, id, claim).await
+    }
+
     async fn delete_upload(&self, id: i64) -> Result<bool, sqlx::Error> {
         let done = sqlx::query("DELETE FROM uploads WHERE id = ?")
             .bind(id)

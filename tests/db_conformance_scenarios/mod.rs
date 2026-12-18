@@ -10,6 +10,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
+mod chunk_claims;
 mod cleanup;
 mod grant_races;
 mod grants;
@@ -18,6 +19,7 @@ mod matching;
 mod recovery;
 mod size;
 mod uploads;
+pub use chunk_claims::*;
 pub use cleanup::*;
 pub use grant_races::*;
 pub use grants::*;

@@ -22,8 +22,8 @@
 //! |------------------------------|--------------------------------------------|
 //! | `GET cache?keys=&version=`   | 200 `{cacheKey, scope, archiveLocation, creationTime}`, or 204 |
 //! | `POST caches {key, version, cacheSize?}` | 201 `{cacheId}`; 409 `actions.cache_upload_in_progress` |
-//! | `PATCH caches/<id>` + `Content-Range: bytes a-b/*` | 204; 400 `request.malformed` |
-//! | `POST caches/<id> {size}`    | 204; 400 `actions.cache_upload_incomplete` |
+//! | `PATCH caches/<id>` + `Content-Range: bytes a-b/*` | 204; 400 `request.malformed`; 404 once a commit started |
+//! | `POST caches/<id> {size}`    | 204; 400 `actions.cache_upload_incomplete`; 409 `actions.cache_upload_in_progress` while a chunk is in flight |
 //!
 //! A `cacheId` the calling task did not reserve, one past
 //! `UPLOAD_TTL_SECONDS`, and one already committed answer 404
@@ -50,7 +50,12 @@
 //! Chunks are stored and committed by the Forgejo dialect's machinery
 //! (`cache::chunked`): each `PATCH` streams to `<folder>/chunks/<first
 //! byte>`, so chunks may come in any order and at once, and one sent
-//! again at the same offset replaces the earlier one. Commit proves the
+//! again at the same offset replaces the earlier one. A chunk claims the
+//! upload while it streams and a commit claims it before reading the
+//! chunks, each by one update of the upload's row (`db::ChunkClaim`), so
+//! across replicas sharing the database a commit never runs while a
+//! chunk is in flight (409) and no chunk lands once a commit started
+//! (404). Commit proves the
 //! chunks tile `[0, size)` with no gap or overlap, copies them into the
 //! `parts/` layout every download path reads, and commits the entry,
 //! replacing an entry the scope already holds under that key and
@@ -63,6 +68,7 @@
 //! key up, would widen that window.
 
 mod chunks;
+mod claim;
 mod lookup;
 mod range;
 mod reserve;

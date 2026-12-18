@@ -18,6 +18,7 @@
 #[allow(dead_code)]
 mod harness;
 
+mod chunk_claims;
 mod client;
 mod downloads;
 mod refusals;

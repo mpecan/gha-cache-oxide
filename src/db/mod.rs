@@ -22,6 +22,7 @@
 //! Postgres SQL strings in `postgres.rs`. A bucket populated by the
 //! upstream server remains readable by this adapter and vice-versa.
 
+mod chunk_claims;
 pub mod entities;
 mod grants;
 pub mod id;
@@ -40,6 +41,7 @@ use crate::db::entities::{
     NewUpload, RepoUsage, StorageLocation, Upload,
 };
 
+pub use chunk_claims::ChunkClaim;
 pub use mysql::MysqlDb;
 pub use postgres::PostgresDb;
 pub use sqlite::SqliteDb;
@@ -205,6 +207,16 @@ pub trait Db: Send + Sync {
     /// # Errors
     /// Returns `sqlx::Error` on update failure.
     async fn touch_upload(&self, id: i64, now_ms: i64) -> Result<bool, sqlx::Error>;
+
+    /// Takes or releases a chunk's claim on a first-version upload, or
+    /// starts its commit (`eventemper` profile; see [`ChunkClaim`] for
+    /// what each step does and what `true` means). Each is one
+    /// conditional update of the upload's row, so a chunk's claim and a
+    /// commit's exclude each other across replicas.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on update failure.
+    async fn claim_upload_chunk(&self, id: i64, claim: ChunkClaim) -> Result<bool, sqlx::Error>;
 
     // ---- storage locations --------------------------------------------
 

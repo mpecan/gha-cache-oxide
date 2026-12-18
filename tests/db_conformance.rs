@@ -429,6 +429,9 @@ db_conformance_cases!(
     download_grants_are_revoked_when_the_entry_is_replaced,
     download_grants_go_with_their_entry,
     delete_expired_download_grants_reaps_only_expired,
+    chunk_claims_exclude_a_commit,
+    chunk_claims_on_a_gone_upload_are_false,
+    concurrent_chunk_claims_and_commit_exclude,
 );
 
 db_conformance_cases!(
@@ -489,6 +492,9 @@ db_conformance_cases!(
     download_grants_are_revoked_when_the_entry_is_replaced,
     download_grants_go_with_their_entry,
     delete_expired_download_grants_reaps_only_expired,
+    chunk_claims_exclude_a_commit,
+    chunk_claims_on_a_gone_upload_are_false,
+    concurrent_chunk_claims_and_commit_exclude,
     grant_minted_during_a_save_again_dies_with_it,
     grant_minted_during_a_removal_is_a_miss,
 );
@@ -551,6 +557,9 @@ db_conformance_cases!(
     download_grants_are_revoked_when_the_entry_is_replaced,
     download_grants_go_with_their_entry,
     delete_expired_download_grants_reaps_only_expired,
+    chunk_claims_exclude_a_commit,
+    chunk_claims_on_a_gone_upload_are_false,
+    concurrent_chunk_claims_and_commit_exclude,
     grant_minted_during_a_removal_is_a_miss,
 );
 

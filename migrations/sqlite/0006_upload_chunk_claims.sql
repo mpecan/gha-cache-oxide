@@ -1,0 +1,24 @@
+-- Chunk claims of first-version uploads (Eventemper `eventemper`
+-- profile, `V1Calls`): a commit is refused while a chunk of the same
+-- upload is in flight, and a chunk that arrives after the commit
+-- started is refused, so a commit only ever commits the bytes it
+-- checked. The claim lives on the upload row, so it holds across
+-- replicas sharing the database.
+--
+-- `chunksInFlight`: chunk PATCHes of this upload being stored now. A
+-- PATCH increments it before streaming (only while `commitStartedAt` is
+-- NULL) and decrements it when done, also when its client goes away
+-- (both updates run in their own tasks, so a cancelled handler cannot
+-- interrupt them, and a failed decrement is retried). A process that
+-- dies mid-PATCH, or a database that fails every retry until the
+-- upload's bound, leaves it raised; the upload then cannot be
+-- committed, and is abandoned at UPLOAD_TTL_SECONDS like any other
+-- upload past its bound (its commit answers 404, a new reservation
+-- replaces it), so a lost decrement never wedges it for longer.
+-- `commitStartedAt`: ms since epoch when a commit claimed the upload
+-- (only while `chunksInFlight` is 0); NULL until then.
+--
+-- The Forgejo dialect and the second version never touch either
+-- column. Not in upstream's schema; upstream ignores the extra columns.
+ALTER TABLE uploads ADD COLUMN chunksInFlight INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE uploads ADD COLUMN commitStartedAt BIGINT;

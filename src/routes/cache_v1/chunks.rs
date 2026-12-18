@@ -5,6 +5,14 @@
 //! reserved it in; any other id (unknown, another task's or
 //! repository's, committed, or past `UPLOAD_TTL_SECONDS`) is 404
 //! `access.not_found`.
+//!
+//! A chunk holds a claim on its upload while it streams, and a commit
+//! claims the upload before it reads the chunks (`db::ChunkClaim`, one
+//! row update each, so they exclude each other across replicas): a
+//! commit while a chunk is in flight is 409
+//! `actions.cache_upload_in_progress`, and a chunk that arrives once a
+//! commit started is 404 `access.not_found`, as for a committed upload
+//! (spec `V1Calls`: "one already committed, is 404").
 
 use std::io;
 use std::sync::Arc;
@@ -17,6 +25,7 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde::Deserialize;
 
+use super::claim::ChunkClaimGuard;
 use super::range::{self, ChunkRange};
 use super::{refuse_v1, write_scope};
 use crate::auth::CacheScope;
@@ -24,6 +33,7 @@ use crate::cache::chunked::{
     ChunkedCommit, ChunkedCommitError, chunk_object_name, complete_chunked_upload,
 };
 use crate::cache::{discard_upload, upload_expired};
+use crate::db::ChunkClaim;
 use crate::db::entities::Upload;
 use crate::db::id::now_ms;
 use crate::routes::errors::{Refusal, internal_error};
@@ -37,7 +47,8 @@ struct CommitBody {
 
 // -- PATCH caches/<cacheId> ----------------------------------------------
 
-/// Streams one chunk to `<folder>/chunks/<first byte>`: 204. A chunk
+/// Streams one chunk to `<folder>/chunks/<first byte>`: 204; 404 once
+/// a commit of the upload has started. A chunk
 /// sent again at the same offset replaces the earlier one. A
 /// `Content-Range` that cannot be read, or that reaches past the
 /// reservation's `cacheSize`, is 400 `request.malformed`; so is a body
@@ -59,13 +70,22 @@ pub(super) async fn upload(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    // Touch before streaming so `cleanup:uploads` leaves an upload
-    // whose chunk is in flight alone.
-    match state.db.touch_upload(upload.id, now_ms()).await {
-        Ok(true) => {}
-        Ok(false) => return upload_not_found(),
-        Err(e) => return internal_error(&e.to_string()),
-    }
+    // The claim also touches the upload, so `cleanup:uploads` leaves an
+    // upload whose chunk is in flight alone. A commit that started
+    // first wins: the chunk is refused as for a committed upload.
+    let claim = match ChunkClaimGuard::take(&state.db, &upload, state.config.upload_ttl).await {
+        Ok(Some(claim)) => claim,
+        Ok(None) => return upload_not_found(),
+        Err(e) => return internal_error(&e),
+    };
+    let resp = store_chunk(&state, &upload, range, body).await;
+    claim.release().await;
+    resp
+}
+
+/// Streams the chunk to storage and answers the `PATCH`, the caller
+/// holding the chunk's claim.
+async fn store_chunk(state: &AppState, upload: &Upload, range: ChunkRange, body: Body) -> Response {
     let object = chunk_object_name(&upload.folder_name, range.first);
     let (stream, mismatch) = exact_length(body, range.len());
     if let Err(e) = state.storage.upload_stream(&object, stream).await {
@@ -83,7 +103,7 @@ pub(super) async fn upload(
     }
     match state.db.touch_upload(upload.id, now_ms()).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => late_chunk(&state, &upload).await,
+        Ok(false) => late_chunk(state, upload).await,
         Err(e) => internal_error(&e.to_string()),
     }
 }
@@ -168,7 +188,8 @@ async fn late_chunk(state: &AppState, upload: &Upload) -> Response {
 /// overlap, else 400 `actions.cache_upload_incomplete` (and the upload
 /// is discarded, as the second version's finalize does); 204, and
 /// lookups find the entry from then on. A body without a non-negative
-/// `size` is 400 `request.malformed`.
+/// `size` is 400 `request.malformed`; a commit while a chunk of the
+/// upload is in flight is 409 `actions.cache_upload_in_progress`.
 pub(super) async fn commit(
     State(state): State<AppState>,
     Extension(scope): Extension<CacheScope>,
@@ -199,6 +220,9 @@ pub(super) async fn commit(
             );
         }
     };
+    if let Err(resp) = begin_commit(&state, &upload).await {
+        return resp;
+    }
     let result = complete_chunked_upload(
         &*state.db,
         state.storage.as_ref(),
@@ -230,6 +254,32 @@ pub(super) async fn commit(
             )
         }
         Err(e) => internal_error(&e.to_string()),
+    }
+}
+
+/// Claims the upload for its commit (`ChunkClaim::BeginCommit`): 409
+/// `actions.cache_upload_in_progress` while a chunk of it is in flight,
+/// so the commit never checks one set of chunks and copies another; 404
+/// when the upload went meanwhile. Chunks that arrive from here on are
+/// refused 404, as for a committed upload.
+#[allow(clippy::result_large_err)]
+async fn begin_commit(state: &AppState, upload: &Upload) -> Result<(), Response> {
+    let claim = ChunkClaim::BeginCommit { now_ms: now_ms() };
+    match state.db.claim_upload_chunk(upload.id, claim).await {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) => return Err(internal_error(&e.to_string())),
+    }
+    match state.db.find_upload_by_id(upload.id).await {
+        Ok(Some(_)) => {
+            tracing::info!(upload_id = upload.id, "v1 commit refused: chunk in flight");
+            Err(refuse_v1(
+                Refusal::UploadInProgress,
+                "A chunk of this upload is still being uploaded; commit once every chunk is done.",
+            ))
+        }
+        Ok(None) => Err(upload_not_found()),
+        Err(e) => Err(internal_error(&e.to_string())),
     }
 }
 

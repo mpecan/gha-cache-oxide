@@ -152,12 +152,20 @@ other when the version hash agrees.
 |---|---|
 | `GET cache?keys=<k1,k2,...>&version=<v>` | `200 {cacheKey, scope, archiveLocation, creationTime}` (RFC 3339), or `204` on a miss |
 | `POST caches {key, version, cacheSize?}` | `201 {cacheId}`; `409` `actions.cache_upload_in_progress` while that key and version is uploading in the write scope |
-| `PATCH caches/<cacheId>`, `Content-Range: bytes <first>-<last>/*` | `204`; chunks in any order, one sent again at an offset replaces it; an unreadable range, or one past `cacheSize`, is `400` `request.malformed` |
-| `POST caches/<cacheId> {size}` | `204`; a body without a non-negative integer `size` is `400` `request.malformed`; chunks that do not tile `0..size` are `400` `actions.cache_upload_incomplete` |
+| `PATCH caches/<cacheId>`, `Content-Range: bytes <first>-<last>/*` | `204`; chunks in any order, one sent again at an offset replaces it; an unreadable range, or one past `cacheSize`, is `400` `request.malformed`; a chunk sent once the upload's commit has started is `404` `access.not_found` |
+| `POST caches/<cacheId> {size}` | `204`; a body without a non-negative integer `size` is `400` `request.malformed`; chunks that do not tile `0..size` are `400` `actions.cache_upload_incomplete`; a commit while a chunk of the upload is still being uploaded is `409` `actions.cache_upload_in_progress` (retry once every chunk is done) |
 
 `cacheId` is a positive integer answering only the task that reserved
 it; another task's, an unknown, a committed and an expired
 (`UPLOAD_TTL_SECONDS`) id are `404` `access.not_found`.
+A chunk holds a claim on its upload in the database while it streams,
+so the commit rule holds across replicas sharing it. The claim is
+released when the chunk ends, also when its client goes away mid-call,
+and a release the database refuses is retried until the upload's
+bound. Only a replica that dies mid-chunk (or a database failing for
+the whole bound) leaves the claim raised, and that upload can then only
+be abandoned at `UPLOAD_TTL_SECONDS` (its commit answers `409` until
+then, `404` after; a new reservation replaces it).
 `archiveLocation` is a no-credential per-lookup download address, as
 `signed_download_url` is (above). The `Accept` header's API version
 is ignored.
@@ -171,7 +179,7 @@ Stable refusal codes of the `eventemper` profile:
 | `access.not_found` | 404 | `not_found` | no such upload, entry or path; an upload past `UPLOAD_TTL_SECONDS`; a download address past `DOWNLOAD_TTL_SECONDS`, superseded by a save-again, or whose entry is gone |
 | `request.malformed` | 400 | `malformed` | a body, query, block id or `Content-Range` the call cannot read; a finalize without `size_bytes` / `size` |
 | `actions.cache_upload_incomplete` | 400 | `invalid_argument` | finalize of an upload whose blocks or chunks are missing |
-| `actions.cache_upload_in_progress` | 409 | `already_exists` | first-version reservation while that key is uploading |
+| `actions.cache_upload_in_progress` | 409 | `already_exists` | first-version reservation while that key is uploading; first-version commit while a chunk of the upload is in flight |
 | `actions.cache_scope_read_only` | 403 | `permission_denied` | a save by a token with no scope of permission 3 |
 
 A wrong HTTP method on a served path, or an unknown twirp method,
