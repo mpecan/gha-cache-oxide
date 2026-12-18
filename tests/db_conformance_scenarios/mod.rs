@@ -11,12 +11,16 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
 mod cleanup;
+mod grant_races;
+mod grants;
 mod management;
 mod matching;
 mod recovery;
 mod size;
 mod uploads;
 pub use cleanup::*;
+pub use grant_races::*;
+pub use grants::*;
 pub use management::*;
 pub use matching::*;
 pub use recovery::*;

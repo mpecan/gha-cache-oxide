@@ -59,6 +59,7 @@ use crate::cache::{
 use crate::config::ServiceProfile;
 use crate::db::entities::{CacheEntry, CacheEntryCoord, MatchRequest, NewUpload, Upload};
 use crate::db::id::{new_upload_id, now_ms};
+use crate::routes::blob::download_url;
 use crate::routes::errors::{Refusal, Surface, internal_error, refuse};
 use crate::routes::proxy::twirp_fallbacks;
 use crate::state::AppState;
@@ -359,7 +360,9 @@ async fn purge_and_retry_loop(state: &AppState, req: MatchRequest<'_>) -> Respon
         Err(e) => return internal_error(&e.to_string()),
     };
     match resolve_download_url(state, &entry).await {
-        Ok(url) => Json(DownloadOk {
+        // The entry went away between the match and the grant.
+        Ok(None) => Json(OkFalse { ok: false }).into_response(),
+        Ok(Some(url)) => Json(DownloadOk {
             ok: true,
             signed_download_url: url,
             matched_key: entry.key,
@@ -372,9 +375,12 @@ async fn purge_and_retry_loop(state: &AppState, req: MatchRequest<'_>) -> Respon
 /// Picks the URL to return for a matched cache entry. Ports
 /// `lib/storage.ts:509-519`:
 ///
-/// - Default URL is the server-proxied `/download/{entry_id}` that the
-///   blob route serves (and that the lazy-merge path (#15) still needs
-///   to mint the merged blob on the first download).
+/// - Default URL is the server-proxied `/download/{id}` that the blob
+///   route serves (and that the lazy-merge path (#15) still needs to
+///   mint the merged blob on the first download): the entry id in the
+///   `github` profile, a fresh download grant in the `eventemper`
+///   profile (`routes::blob::download_url`; `None` when the entry is
+///   gone by then).
 /// - When `ENABLE_DIRECT_DOWNLOADS` is on AND the adapter can sign URLs
 ///   AND the location's `mergedAt` is set, return a presigned URL so the
 ///   client streams direct from the object store (10-minute TTL, set
@@ -384,29 +390,32 @@ async fn purge_and_retry_loop(state: &AppState, req: MatchRequest<'_>) -> Respon
 ///
 /// Called from `purge_and_retry_loop` after the matched entry's
 /// storage has been confirmed healthy by `probe_storage_for_entry`.
-async fn resolve_download_url(state: &AppState, entry: &CacheEntry) -> Result<String, sqlx::Error> {
-    let default_url = format!(
-        "{}/download/{}",
-        trim_slash(state.config.api_base_url.as_str()),
-        entry.id
-    );
+async fn resolve_download_url(
+    state: &AppState,
+    entry: &CacheEntry,
+) -> Result<Option<String>, sqlx::Error> {
+    // `ENABLE_DIRECT_DOWNLOADS` is refused in the `eventemper` profile,
+    // so a grant is minted only for the address actually handed out.
+    let Some(default_url) = download_url(state, &entry.id).await? else {
+        return Ok(None);
+    };
     if !state.config.enable_direct_downloads {
-        return Ok(default_url);
+        return Ok(Some(default_url));
     }
     // `cache_entries.locationId` is `NOT NULL` with `ON DELETE CASCADE`
     // in both dialects (`migrations/*/0001_initial_schema.sql`), so a
     // matched entry always has a location. This arm is defensive — a
     // schema-invariant violation would be the only way to reach it.
     let Some(location) = state.db.find_location_for_entry(&entry.id).await? else {
-        return Ok(default_url);
+        return Ok(Some(default_url));
     };
     if location.merged_at.is_none() {
-        return Ok(default_url);
+        return Ok(Some(default_url));
     }
     let merged_name = format!("{}/merged", location.folder_name);
     match state.storage.signed_url(&merged_name).await {
-        Ok(Some(url)) => Ok(url.to_string()),
-        Ok(None) => Ok(default_url),
+        Ok(Some(url)) => Ok(Some(url.to_string())),
+        Ok(None) => Ok(Some(default_url)),
         Err(e) => {
             // Signing failures for an otherwise-valid location are
             // observability-grade — fall back to the server URL so the
@@ -416,7 +425,7 @@ async fn resolve_download_url(state: &AppState, entry: &CacheEntry) -> Result<St
                 location_id = %location.id,
                 "signed_url failed; falling back to server-proxied download URL",
             );
-            Ok(default_url)
+            Ok(Some(default_url))
         }
     }
 }

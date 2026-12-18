@@ -229,63 +229,48 @@ impl Db for PostgresDb {
         Ok(())
     }
 
+    async fn create_download_grant(
+        &self,
+        cache_entry_id: &str,
+        expires_at_ms: i64,
+    ) -> Result<Option<String>, sqlx::Error> {
+        super::grants::postgres_create(&self.pool, cache_entry_id, expires_at_ms).await
+    }
+
+    async fn find_location_for_grant(
+        &self,
+        token: &str,
+        now_ms: i64,
+    ) -> Result<Option<StorageLocation>, sqlx::Error> {
+        super::grants::postgres_resolve(&self.pool, token, now_ms).await
+    }
+
+    async fn delete_expired_download_grants(&self, now_ms: i64) -> Result<u64, sqlx::Error> {
+        super::grants::postgres_delete_expired(&self.pool, now_ms).await
+    }
+
     async fn try_mark_merge_started(
         &self,
         location_id: &str,
         now_ms: i64,
     ) -> Result<bool, sqlx::Error> {
-        let rows = sqlx::query(
-            "UPDATE storage_locations SET \"mergeStartedAt\" = $1 \
-             WHERE id = $2 AND \"mergeStartedAt\" IS NULL AND \"mergedAt\" IS NULL",
-        )
-        .bind(now_ms)
-        .bind(location_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(rows == 1)
+        super::merge::postgres_try_mark_merge_started(&self.pool, location_id, now_ms).await
     }
 
     async fn mark_merged(&self, location_id: &str, now_ms: i64) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE storage_locations SET \"mergedAt\" = $1 WHERE id = $2")
-            .bind(now_ms)
-            .bind(location_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        super::merge::postgres_mark_merged(&self.pool, location_id, now_ms).await
     }
 
     async fn reset_merge_flags(&self, location_id: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE storage_locations SET \"mergeStartedAt\" = NULL, \"mergedAt\" = NULL WHERE id = $1",
-        )
-        .bind(location_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        super::merge::postgres_reset_merge_flags(&self.pool, location_id).await
     }
 
     async fn get_merge_state(&self, location_id: &str) -> Result<Option<MergeState>, sqlx::Error> {
-        sqlx::query_as::<_, MergeState>(
-            "SELECT \"mergeStartedAt\", \"mergedAt\" FROM storage_locations WHERE id = $1",
-        )
-        .bind(location_id)
-        .fetch_optional(&self.pool)
-        .await
+        super::merge::postgres_get_merge_state(&self.pool, location_id).await
     }
 
     async fn clear_stale_merge_claims(&self, cutoff_ms: i64) -> Result<u64, sqlx::Error> {
-        let rows = sqlx::query(
-            "UPDATE storage_locations SET \"mergeStartedAt\" = NULL \
-             WHERE \"mergeStartedAt\" IS NOT NULL \
-               AND \"mergedAt\" IS NULL \
-               AND \"mergeStartedAt\" < $1",
-        )
-        .bind(cutoff_ms)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(rows)
+        super::merge::postgres_clear_stale_merge_claims(&self.pool, cutoff_ms).await
     }
 
     async fn find_stale_uploads(

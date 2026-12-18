@@ -13,8 +13,9 @@ use crate::auth::CacheScope;
 use crate::cache::match_servable_entry;
 use crate::config::ServiceProfile;
 use crate::db::entities::{CacheEntry, MatchRequest};
+use crate::routes::blob::download_url;
 use crate::routes::errors::{Refusal, internal_error};
-use crate::routes::twirp::{lookup_scopes, match_rules, trim_slash};
+use crate::routes::twirp::{lookup_scopes, match_rules};
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -63,10 +64,10 @@ pub(super) async fn find(
         rules: match_rules(ServiceProfile::Eventemper),
     };
     // `ENABLE_DIRECT_DOWNLOADS` is refused in this profile, so the
-    // archive is always served by `/download/<id>`.
+    // archive is always served by `/download/<grant>`.
     let matched = match_servable_entry(&*state.db, state.storage.as_ref(), false, req).await;
     match matched {
-        Ok(Some(entry)) => hit(&state, entry),
+        Ok(Some(entry)) => hit(&state, entry).await,
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => internal_error(&e.to_string()),
     }
@@ -92,18 +93,21 @@ fn parse_query(
     }
 }
 
-fn hit(state: &AppState, entry: CacheEntry) -> Response {
+/// A hit, its `archiveLocation` a download grant minted for this
+/// lookup (`routes::blob::download_url`); 204 when the entry went away
+/// between the match and the grant.
+async fn hit(state: &AppState, entry: CacheEntry) -> Response {
     let Some(saved) = DateTime::from_timestamp_millis(entry.updated_at) else {
         return internal_error(&format!(
             "cache entry {} has an updatedAt out of range: {}",
             entry.id, entry.updated_at
         ));
     };
-    let archive_location = format!(
-        "{}/download/{}",
-        trim_slash(state.config.api_base_url.as_str()),
-        entry.id
-    );
+    let archive_location = match download_url(state, &entry.id).await {
+        Ok(Some(url)) => url,
+        Ok(None) => return StatusCode::NO_CONTENT.into_response(),
+        Err(e) => return internal_error(&e.to_string()),
+    };
     Json(Hit {
         cache_key: entry.key,
         scope: entry.scope,

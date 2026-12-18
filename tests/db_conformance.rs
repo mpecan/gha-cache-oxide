@@ -329,6 +329,11 @@ pub async fn run_conformance_suite(db: &dyn Db) {
     scenarios::find_cache_entry_by_id_returns_row_or_none(db).await;
     scenarios::find_storage_location_by_id_returns_row_or_none(db).await;
     scenarios::delete_cache_entries_by_filter_narrows_and_counts(db).await;
+    scenarios::download_grant_resolves_until_it_expires(db).await;
+    scenarios::download_grant_for_a_missing_entry_is_none(db).await;
+    scenarios::download_grants_are_revoked_when_the_entry_is_replaced(db).await;
+    scenarios::download_grants_go_with_their_entry(db).await;
+    scenarios::delete_expired_download_grants_reaps_only_expired(db).await;
 }
 
 // ------------------------------------------------------------------------
@@ -419,6 +424,11 @@ db_conformance_cases!(
     find_cache_entry_by_id_returns_row_or_none,
     find_storage_location_by_id_returns_row_or_none,
     delete_cache_entries_by_filter_narrows_and_counts,
+    download_grant_resolves_until_it_expires,
+    download_grant_for_a_missing_entry_is_none,
+    download_grants_are_revoked_when_the_entry_is_replaced,
+    download_grants_go_with_their_entry,
+    delete_expired_download_grants_reaps_only_expired,
 );
 
 db_conformance_cases!(
@@ -474,6 +484,13 @@ db_conformance_cases!(
     find_cache_entry_by_id_returns_row_or_none,
     find_storage_location_by_id_returns_row_or_none,
     delete_cache_entries_by_filter_narrows_and_counts,
+    download_grant_resolves_until_it_expires,
+    download_grant_for_a_missing_entry_is_none,
+    download_grants_are_revoked_when_the_entry_is_replaced,
+    download_grants_go_with_their_entry,
+    delete_expired_download_grants_reaps_only_expired,
+    grant_minted_during_a_save_again_dies_with_it,
+    grant_minted_during_a_removal_is_a_miss,
 );
 
 db_conformance_cases!(
@@ -529,6 +546,12 @@ db_conformance_cases!(
     find_cache_entry_by_id_returns_row_or_none,
     find_storage_location_by_id_returns_row_or_none,
     delete_cache_entries_by_filter_narrows_and_counts,
+    download_grant_resolves_until_it_expires,
+    download_grant_for_a_missing_entry_is_none,
+    download_grants_are_revoked_when_the_entry_is_replaced,
+    download_grants_go_with_their_entry,
+    delete_expired_download_grants_reaps_only_expired,
+    grant_minted_during_a_removal_is_a_miss,
 );
 
 /// Smoke test for the programmatic runner — `SQLite` entry point always

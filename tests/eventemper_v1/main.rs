@@ -9,7 +9,8 @@
 //! - Refusals: 204 miss, 409 in progress, other task's id 404, gap 400,
 //!   unreadable `Content-Range` 400, committed or expired id 404, 403
 //!   with no write scope, 401 without a cache token.
-//! - Saving again replaces the entry.
+//! - Saving again replaces the entry; download addresses are
+//!   per-lookup grants (`downloads`).
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
@@ -18,6 +19,7 @@
 mod harness;
 
 mod client;
+mod downloads;
 mod refusals;
 
 use client::{commit, lookup, patch, reserve, restore, restore_v2, save, save_v2};
@@ -42,7 +44,12 @@ async fn v1_round_trip_with_chunks_out_of_order() {
     let id = location
         .strip_prefix(&format!("{}/download/", srv.base))
         .unwrap();
-    assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+    // A download grant: 128 random bits as 32 lowercase hex characters.
+    assert_eq!(id.len(), 32, "{location}");
+    assert!(
+        id.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
     let saved = chrono::DateTime::parse_from_rfc3339(hit["creationTime"].as_str().unwrap());
     let age = chrono::Utc::now().signed_duration_since(saved.unwrap());
     assert!(age.num_seconds().abs() < 60, "{hit}");
@@ -103,12 +110,12 @@ async fn saving_again_replaces_the_entry() {
 
     let (second, archive) = restore(&srv, &token, "again").await.unwrap();
     assert_eq!(archive, "second, longer archive");
-    // The earlier address now serves the replacement, never the old one.
+    // The earlier address stops working at once; never the old archive.
     let old = reqwest::get(first["archiveLocation"].as_str().unwrap())
         .await
         .unwrap();
-    assert_eq!(old.text().await.unwrap(), "second, longer archive");
-    assert_eq!(first["archiveLocation"], second["archiveLocation"]);
+    assert_eq!(old.status(), StatusCode::NOT_FOUND);
+    assert_ne!(first["archiveLocation"], second["archiveLocation"]);
 
     // A v2 save under the same key and version replaces it too.
     save_v2(&srv, &token, "again", "third, from v2").await;

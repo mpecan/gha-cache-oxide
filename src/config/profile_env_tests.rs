@@ -237,3 +237,39 @@ fn upload_ttl_rejects_zero_and_garbage() {
         }
     }
 }
+
+#[test]
+fn download_ttl_defaults_to_an_hour_and_parses_custom() {
+    with_env(&eventemper_env(), || {
+        assert_eq!(
+            AppConfig::from_env().unwrap().download_ttl,
+            std::time::Duration::from_secs(3600)
+        );
+    });
+    let mut env = eventemper_env();
+    set(&mut env, "DOWNLOAD_TTL_SECONDS", Some("45"));
+    with_env(&env, || {
+        let cfg = AppConfig::from_env().unwrap();
+        assert_eq!(cfg.download_ttl, std::time::Duration::from_secs(45));
+        assert_eq!(
+            cfg.upload_ttl,
+            std::time::Duration::from_secs(3600),
+            "the two bounds are separate settings"
+        );
+    });
+}
+
+#[test]
+fn download_ttl_rejects_zero_and_garbage() {
+    for bad in ["0", "1h", "-5", "4294967296"] {
+        let mut env = eventemper_env();
+        set(&mut env, "DOWNLOAD_TTL_SECONDS", Some(bad));
+        match expect_err(&env) {
+            ConfigError::Invalid {
+                var: "DOWNLOAD_TTL_SECONDS",
+                ..
+            } => {}
+            other => panic!("{bad}: expected DOWNLOAD_TTL_SECONDS error, got {other:?}"),
+        }
+    }
+}

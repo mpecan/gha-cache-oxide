@@ -72,6 +72,9 @@ impl AppConfig {
             upload_ttl: std::time::Duration::from_secs(u64::from(
                 super::DEFAULT_UPLOAD_TTL_SECONDS,
             )),
+            download_ttl: std::time::Duration::from_secs(u64::from(
+                super::DEFAULT_DOWNLOAD_TTL_SECONDS,
+            )),
             default_actions_results_url: "https://results-receiver.test/"
                 .parse()
                 .expect("hardcoded valid URL literal"),

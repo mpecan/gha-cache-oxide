@@ -23,7 +23,10 @@
 //! upstream server remains readable by this adapter and vice-versa.
 
 pub mod entities;
+mod grants;
 pub mod id;
+mod matching;
+mod merge;
 mod mysql;
 mod postgres;
 mod reserve;
@@ -33,8 +36,8 @@ mod tx;
 use async_trait::async_trait;
 
 use crate::db::entities::{
-    CacheEntry, CacheEntryCoord, CacheEntryFilter, MatchRequest, MatchRules, MatchType,
-    MatchedEntry, MergeState, NewUpload, RepoUsage, StorageLocation, Upload,
+    CacheEntry, CacheEntryCoord, CacheEntryFilter, MatchRequest, MatchedEntry, MergeState,
+    NewUpload, RepoUsage, StorageLocation, Upload,
 };
 
 pub use mysql::MysqlDb;
@@ -61,7 +64,7 @@ pub struct ScopeQuery<'a> {
     pub scope: &'a str,
     pub repo_id: &'a str,
     /// Compare keys byte for byte, letter case kept, even on a driver
-    /// whose default comparison folds case ([`MatchRules::Strict`]).
+    /// whose default comparison folds case ([`MatchRules::Strict`](entities::MatchRules::Strict)).
     pub case_sensitive: bool,
 }
 
@@ -141,7 +144,7 @@ pub trait Db: Send + Sync {
 
     /// Reads a row from `uploads` matching the given coordinates.
     ///
-    /// With `case_sensitive` (the [`MatchRules::Strict`] rules), `key`
+    /// With `case_sensitive` (the [`MatchRules::Strict`](entities::MatchRules::Strict) rules), `key`
     /// and `scope` compare byte for byte even on a driver whose default
     /// comparison folds letter case (`MySQL`); without it each driver
     /// compares as it always has.
@@ -226,6 +229,39 @@ pub trait Db: Send + Sync {
         location_id: &str,
         now_ms: i64,
     ) -> Result<(), sqlx::Error>;
+
+    // ---- download grants (`eventemper` download addresses) ------------
+
+    /// Mints a download grant for `cache_entry_id`, live until
+    /// `expires_at_ms`, and returns its token (128 bits, the id the
+    /// download address names). `None` when the entry is gone.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on insert failure.
+    async fn create_download_grant(
+        &self,
+        cache_entry_id: &str,
+        expires_at_ms: i64,
+    ) -> Result<Option<String>, sqlx::Error>;
+
+    /// The storage location behind the entry a grant names, while the
+    /// grant's `expiresAt` is after `now_ms`; `None` for an unknown,
+    /// expired or revoked grant. The token compares byte for byte.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on query failure.
+    async fn find_location_for_grant(
+        &self,
+        token: &str,
+        now_ms: i64,
+    ) -> Result<Option<StorageLocation>, sqlx::Error>;
+
+    /// Deletes every grant whose `expiresAt` is at or before `now_ms`;
+    /// returns how many. Run by `cleanup:uploads`.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on delete failure.
+    async fn delete_expired_download_grants(&self, now_ms: i64) -> Result<u64, sqlx::Error>;
 
     // ---- lazy-merge state (issue #15) ----------------------------------
 
@@ -557,12 +593,12 @@ pub trait Db: Send + Sync {
     /// Looks up a cache entry matching `req` — per scope, in the order
     /// given: exact primary, then prefix primary, then each restore
     /// key's exact and prefix variants. Returns the first hit together
-    /// with a `MatchType`.
+    /// with a [`MatchType`](entities::MatchType).
     ///
-    /// Under [`MatchRules::Upstream`] this line-matches upstream
+    /// Under [`MatchRules::Upstream`](entities::MatchRules::Upstream) this line-matches upstream
     /// `lib/storage.ts#matchCacheEntry`, including its early return:
     /// with empty `restore_keys` only the first scope is searched.
-    /// Under [`MatchRules::Strict`] every scope is searched and keys
+    /// Under [`MatchRules::Strict`](entities::MatchRules::Strict) every scope is searched and keys
     /// keep letter case. The walk is dialect-agnostic; only the two
     /// lookup queries differ per driver.
     ///
@@ -572,47 +608,7 @@ pub trait Db: Send + Sync {
         &self,
         req: MatchRequest<'_>,
     ) -> Result<Option<MatchedEntry>, sqlx::Error> {
-        for scope in req.scopes {
-            let q = ScopeQuery {
-                version: req.version,
-                scope,
-                repo_id: req.repo_id,
-                case_sensitive: req.rules.case_sensitive(),
-            };
-
-            if let Some(entry) = self.find_entry_by_exact_key(req.primary_key, &q).await? {
-                return Ok(Some(MatchedEntry {
-                    entry,
-                    match_type: MatchType::ExactPrimary,
-                }));
-            }
-            if let Some(entry) = self.find_entry_by_prefix_key(req.primary_key, &q).await? {
-                return Ok(Some(MatchedEntry {
-                    entry,
-                    match_type: MatchType::PrefixedPrimary,
-                }));
-            }
-            // Upstream stops after the first scope when there are no
-            // restore keys; the spec's KeyMatching searches them all.
-            if req.restore_keys.is_empty() && req.rules == MatchRules::Upstream {
-                return Ok(None);
-            }
-            for rk in req.restore_keys {
-                if let Some(entry) = self.find_entry_by_exact_key(rk, &q).await? {
-                    return Ok(Some(MatchedEntry {
-                        entry,
-                        match_type: MatchType::ExactRestore,
-                    }));
-                }
-                if let Some(entry) = self.find_entry_by_prefix_key(rk, &q).await? {
-                    return Ok(Some(MatchedEntry {
-                        entry,
-                        match_type: MatchType::PrefixedRestore,
-                    }));
-                }
-            }
-        }
-        Ok(None)
+        matching::match_cache_entry(self, req).await
     }
 
     // ---- test escape hatch --------------------------------------------

@@ -59,6 +59,7 @@ Optional knobs with defaults: `PORT` (3000), `TRANSFER_PORT` and `TLS_CERT_FILE`
 | `TOKEN_JWKS_URL` | `https://token.actions.githubusercontent.com/.well-known/jwks` (github) | Key set the token's `kid` is resolved against. Required in the `eventemper` profile: `<forge URL>/api/v1/actions/cache/jwks`. |
 | `TOKEN_AUDIENCE` | unset (github: `aud` not checked, as upstream) | Required `aud` of the token, compared exactly; when set in the `github` profile it is enforced there too, and a token without `aud` is refused. Required in the `eventemper` profile: the forge's `cache_service_url` as configured, without a final `/`. |
 | `UPLOAD_TTL_SECONDS` | `3600` | `eventemper` profile: how long an unfinalised upload's address accepts blocks, counted from the reservation and checked on every request, so it holds before `cleanup:uploads` removes the row. At least 1. No effect in the `github` profile. |
+| `DOWNLOAD_TTL_SECONDS` | `3600` | `eventemper` profile: how long a download address (`signed_download_url`, the first version's `archiveLocation`) keeps working, counted from the lookup that handed it out and checked on every request, so it holds before `cleanup:uploads` reaps the expired grant. At least 1. No effect in the `github` profile. |
 
 In the `eventemper` profile every protocol call's token is verified
 (RS256 by `kid`; `iss`, `aud`, `exp` and `nbf` must all be present and
@@ -124,11 +125,21 @@ that never existed. `FinalizeCacheEntryUpload` must carry `size_bytes`
 `actions.cache_upload_incomplete`. Every
 upload is bound to the reserving token's `task_id`: another task, a
 matrix sibling of the same repository and scope included, cannot
-finalise it (`404` `access.not_found`). `signed_download_url` names
-the cache entry's id, a UUID v4 (122 random bits) in both profiles;
-saving again keeps the entry's id, so an address handed out earlier
-serves the replacement archive, and it stops working once the entry is
-removed.
+finalise it (`404` `access.not_found`).
+
+Every lookup that hits (`GetCacheEntryDownloadURL`, the first
+version's `GET cache`) hands out its own download address,
+`<API_BASE_URL>/download/<grant>`: a 128-bit token minted for that
+lookup and stored in the database (`download_grants`), so it works
+across restarts and across replicas sharing the database. Two lookups
+get two addresses. An address stops working `DOWNLOAD_TTL_SECONDS`
+after its lookup, at once when the entry is saved again (the new
+archive gets new addresses from later lookups) and when the entry is
+removed; an address that no longer works answers `404`
+`access.not_found`, as one that never existed. Expired grants are
+reaped on the `cleanup:uploads` cadence. The `github` profile keeps
+upstream's `/download/<entry id>`: one address per entry, serving the
+replacement after a save-again and not time-bounded.
 
 The `eventemper` profile also serves the protocol's first version under
 `/_apis/artifactcache/` (what `@actions/cache` speaks against any host
@@ -147,8 +158,8 @@ other when the version hash agrees.
 `cacheId` is a positive integer answering only the task that reserved
 it; another task's, an unknown, a committed and an expired
 (`UPLOAD_TTL_SECONDS`) id are `404` `access.not_found`.
-`archiveLocation` is the same no-credential `/download/<entry id>`
-address `signed_download_url` names. The `Accept` header's API version
+`archiveLocation` is a no-credential per-lookup download address, as
+`signed_download_url` is (above). The `Accept` header's API version
 is ignored.
 
 Stable refusal codes of the `eventemper` profile:
@@ -157,7 +168,7 @@ Stable refusal codes of the `eventemper` profile:
 |---|---|---|---|
 | `access.sign_in_required` | 401 | `unauthenticated` | no cache token, or one that fails verification against the key set |
 | `actions.cache_key_set_unavailable` | 503 | `unavailable` | the forge's key set (`TOKEN_JWKS_URL`) cannot be fetched |
-| `access.not_found` | 404 | `not_found` | no such upload, entry or path; an upload past `UPLOAD_TTL_SECONDS` |
+| `access.not_found` | 404 | `not_found` | no such upload, entry or path; an upload past `UPLOAD_TTL_SECONDS`; a download address past `DOWNLOAD_TTL_SECONDS`, superseded by a save-again, or whose entry is gone |
 | `request.malformed` | 400 | `malformed` | a body, query, block id or `Content-Range` the call cannot read; a finalize without `size_bytes` / `size` |
 | `actions.cache_upload_incomplete` | 400 | `invalid_argument` | finalize of an upload whose blocks or chunks are missing |
 | `actions.cache_upload_in_progress` | 409 | `already_exists` | first-version reservation while that key is uploading |

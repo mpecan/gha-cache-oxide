@@ -53,16 +53,13 @@
 //!   bits, upstream's); the `eventemper` profile names a 128-bit
 //!   transfer token instead and bounds the address's life (see
 //!   `blob::upload`).
-//! - Download: `/download/{cache_entry_id}` names the cache entry's id,
-//!   a UUID v4 (122 random bits, `db::id::new_uuid`) in both profiles.
-//!   Saving again under the same key, version and scope keeps the
-//!   entry's id and repoints it at the new storage location, deleting
-//!   the old one: the address handed out before the save then serves
-//!   the replacement archive, never the replaced one, and stops
-//!   working once the entry is removed (by the cleanup passes, the
-//!   management API, or the download path's purge of a broken entry).
-//!   It is not otherwise time-bounded; the spec bounds the life of
-//!   upload addresses only.
+//! - Download: `/download/{id}`. The `github` profile names the cache
+//!   entry's id (a UUID v4), as upstream; the `eventemper` profile
+//!   names a per-lookup download grant (128 bits) that stops working
+//!   `DOWNLOAD_TTL_SECONDS` after the lookup, on a save-again and when
+//!   the entry is removed (see `blob::grant`). Both resolve to the
+//!   entry's storage location, and from there the download machinery
+//!   below (merged blob, lazy merge, parts) is the same.
 //!
 //! In the `eventemper` profile refusals answer `{code, message}` with
 //! the stable code (`access.not_found`, `request.malformed`), through
@@ -82,6 +79,7 @@ use axum::routing::{get, put};
 use futures::{StreamExt, TryStreamExt};
 
 use crate::config::ServiceProfile;
+use crate::db::entities::StorageLocation;
 use crate::db::id::now_ms;
 use crate::merge::{self, LazyMergeOutcome, WaitMergeError};
 use crate::routes::errors::{Refusal, Surface, internal_error, refuse, service_unavailable_retry};
@@ -89,15 +87,18 @@ use crate::state::AppState;
 use crate::storage::{ByteStream, StorageAdapter, StorageError};
 
 mod block_id;
+mod grant;
 mod upload;
+
+pub(crate) use grant::download_url;
 
 /// Canonical upload path (`CreateCacheEntry`'s `signed_upload_url`).
 const UPLOAD_PATH: &str = "/devstoreaccount1/upload/{upload_id}";
 /// Un-prefixed upload alias (issue #74).
 const UPLOAD_ALIAS_PATH: &str = "/upload/{upload_id}";
 /// Download path (`signed_download_url`, and the first version's
-/// `archiveLocation`).
-const DOWNLOAD_PATH: &str = "/download/{cache_entry_id}";
+/// `archiveLocation`): an entry id or a grant token (`blob::grant`).
+const DOWNLOAD_PATH: &str = "/download/{download_id}";
 
 /// Every path [`router`] serves: the transfer paths. With
 /// `TRANSFER_PORT` set they are served on the transfer listener only,
@@ -137,23 +138,29 @@ pub(super) fn refuse_rest(profile: ServiceProfile, refusal: Refusal, message: &s
 
 pub(crate) async fn download(
     State(state): State<AppState>,
-    cache_entry_id: Result<Path<String>, PathRejection>,
+    download_id: Result<Path<String>, PathRejection>,
 ) -> Response {
     let profile = state.config.service_profile;
-    let cache_entry_id = match cache_entry_id {
+    let download_id = match download_id {
         Ok(Path(id)) => id,
         Err(_) if profile == ServiceProfile::Eventemper => return entry_not_found(profile),
         Err(rej) => return rej.into_response(),
     };
-    let location = match state.db.find_location_for_entry(&cache_entry_id).await {
-        Ok(Some(l)) => l,
-        Ok(None) => return entry_not_found(profile),
-        Err(e) => return internal_error(&e.to_string()),
-    };
+    match grant::location_for_address(&state, &download_id).await {
+        Ok(Some(location)) => serve_location(&state, location).await,
+        Ok(None) => entry_not_found(profile),
+        Err(e) => internal_error(&e.to_string()),
+    }
+}
 
-    spawn_touch_last_downloaded(&state, &location.id);
+/// Serves the archive at `location`: the merged blob when there is one,
+/// else the parts (merging them on the way out when no merge is under
+/// way).
+async fn serve_location(state: &AppState, location: StorageLocation) -> Response {
+    let profile = state.config.service_profile;
+    spawn_touch_last_downloaded(state, &location.id);
 
-    let merged_blob_missing = match try_serve_merged_blob(&state, &location).await {
+    let merged_blob_missing = match try_serve_merged_blob(state, &location).await {
         MergedBlobOutcome::Served(resp) => return resp,
         MergedBlobOutcome::Missing => true,
         MergedBlobOutcome::NotApplicable => false,
@@ -204,7 +211,7 @@ pub(crate) async fn download(
     // deleting them mid-stream. Upstream still has this race
     // (`lib/storage.ts:301-306`); we deliberately diverge to close it.
     if location.merge_started_at.is_some() {
-        return wait_or_error(&state, &location.id, &location.folder_name).await;
+        return wait_or_error(state, &location.id, &location.folder_name).await;
     }
 
     // Cold cache: claim the merge via CAS and tee the parts into a
@@ -224,7 +231,7 @@ pub(crate) async fn download(
         // merge to land and serve the merged blob — issue #51. The
         // previous fallback (stream parts directly) raced with the
         // winner's parts-deletion mid-stream.
-        Ok(LazyMergeOutcome::LostRace) => wait_or_error(&state, &location_id, &folder).await,
+        Ok(LazyMergeOutcome::LostRace) => wait_or_error(state, &location_id, &folder).await,
         Err(e) => internal_error(&e.to_string()),
     }
 }
@@ -248,10 +255,7 @@ enum MergedBlobOutcome {
 /// `ObjectNotFound` (backup-restore / out-of-sync DB — issue #17).
 /// Returns [`MergedBlobOutcome::Served`] wrapping a 500 on any other
 /// storage error; the caller short-circuits.
-async fn try_serve_merged_blob(
-    state: &AppState,
-    location: &crate::db::entities::StorageLocation,
-) -> MergedBlobOutcome {
+async fn try_serve_merged_blob(state: &AppState, location: &StorageLocation) -> MergedBlobOutcome {
     if location.merged_at.is_none() {
         return MergedBlobOutcome::NotApplicable;
     }

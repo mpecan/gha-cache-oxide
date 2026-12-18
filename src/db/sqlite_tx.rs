@@ -63,6 +63,9 @@ impl DbTx for SqliteTx<'_> {
         .await?;
 
         if let Some((entry_id, old_location_id, old_folder_name)) = existing {
+            // Saving again keeps the entry's id: revoke the download
+            // addresses handed out for the archive being replaced.
+            crate::db::grants::sqlite_revoke(&mut self.tx, &entry_id).await?;
             sqlx::query("UPDATE cache_entries SET updatedAt = ?, locationId = ? WHERE id = ?")
                 .bind(now_ms)
                 .bind(new_location_id)

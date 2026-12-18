@@ -21,6 +21,8 @@
 //!
 //! `cleanup:repo-size` (not in upstream) runs on the hourly cadence,
 //! after parts and merges, when `CACHE_MAX_REPO_SIZE_GB` is set.
+//! `cleanup:download-grants` (not in upstream) runs on the uploads
+//! cadence, after `cleanup:uploads`, and reaps expired download grants.
 //!
 //! Defaults match upstream cron exactly. Operators can override each
 //! cadence via `CLEANUP_{UPLOADS,HOURLY,DAILY}_SCHEDULE` env vars
@@ -43,6 +45,7 @@ use crate::db::Db;
 use crate::storage::StorageAdapter;
 
 pub(crate) mod entries;
+pub(crate) mod grants;
 pub(crate) mod locations;
 pub(crate) mod merges;
 pub(crate) mod parts;
@@ -89,6 +92,9 @@ pub async fn run_all(
 ) -> CleanupReport {
     let merges_reset = merges::run(db, now_ms).await;
     let uploads_deleted = uploads::run(db, storage, now_ms).await;
+    // Logged by the pass itself: the report's shape is the management
+    // API's, kept as it was.
+    grants::run(db, now_ms).await;
     let parts_deleted = parts::run(db, storage, now_ms).await;
     let entries_deleted = entries::run(db, storage, now_ms, retention).await;
     let locations_deleted = locations::run(db, storage).await;

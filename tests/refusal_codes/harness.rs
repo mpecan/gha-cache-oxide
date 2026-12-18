@@ -116,6 +116,9 @@ pub struct Server {
     /// Not every test binary that includes the harness reads it.
     #[allow(dead_code)]
     pub db: Arc<dyn Db>,
+    /// The served state, for [`Server::serve_replica`].
+    #[allow(dead_code)]
+    state: AppState,
     _tmp: TempDir,
 }
 
@@ -174,17 +177,38 @@ pub async fn serve_with_jwks(
             ..defaults
         },
     };
-    let app = gha_cache_oxide::build_app(AppState::new(db.clone(), storage, jwks, tweak(config)));
+    let state = AppState::new(db.clone(), storage, jwks, tweak(config));
+    let app = gha_cache_oxide::build_app(state.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         base,
         http: reqwest::Client::new(),
         db,
+        state,
         _tmp: tmp,
     }
 }
 
 impl Server {
+    /// Starts a second server on a fresh port sharing only this one's
+    /// database, storage and configuration: a replica, or this server
+    /// after a restart (no in-process state carries over). Returns its
+    /// base address.
+    #[allow(dead_code)]
+    pub async fn serve_replica(&self) -> String {
+        let state = AppState::new(
+            self.state.db.clone(),
+            self.state.storage.clone(),
+            Arc::new(JwksCache::new(Arc::new(StaticFetcher))),
+            (*self.state.config).clone(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = gha_cache_oxide::build_app(state);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
     pub async fn twirp(&self, method: &str, token: Option<&str>, body: &str) -> reqwest::Response {
         let mut req = self
             .http

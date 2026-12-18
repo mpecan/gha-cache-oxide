@@ -1,10 +1,9 @@
 //! `MySQL` driver: concrete [`Db`] / [`DbTx`] implementations and all
 //! `MySQL`-dialect SQL literals.
 //!
-//! Mirror of `postgres.rs` — the conformance suite is driver-agnostic,
-//! so the only per-dialect differences are the SQL literal flavour.
-//! A reviewer comparing the three drivers diffs this file against
-//! `postgres.rs` and `sqlite.rs` side-by-side.
+//! Mirror of `postgres.rs` (the conformance suite is driver-agnostic):
+//! only the SQL literal flavour differs. Download-grant queries live in
+//! `grants.rs`, lazy-merge state queries in `merge.rs`.
 //!
 //! # Column quoting
 //!
@@ -277,63 +276,48 @@ impl Db for MysqlDb {
         Ok(())
     }
 
+    async fn create_download_grant(
+        &self,
+        cache_entry_id: &str,
+        expires_at_ms: i64,
+    ) -> Result<Option<String>, sqlx::Error> {
+        super::grants::mysql_create(&self.pool, cache_entry_id, expires_at_ms).await
+    }
+
+    async fn find_location_for_grant(
+        &self,
+        token: &str,
+        now_ms: i64,
+    ) -> Result<Option<StorageLocation>, sqlx::Error> {
+        super::grants::mysql_resolve(&self.pool, token, now_ms).await
+    }
+
+    async fn delete_expired_download_grants(&self, now_ms: i64) -> Result<u64, sqlx::Error> {
+        super::grants::mysql_delete_expired(&self.pool, now_ms).await
+    }
+
     async fn try_mark_merge_started(
         &self,
         location_id: &str,
         now_ms: i64,
     ) -> Result<bool, sqlx::Error> {
-        let rows = sqlx::query(
-            "UPDATE storage_locations SET `mergeStartedAt` = ? \
-             WHERE id = ? AND `mergeStartedAt` IS NULL AND `mergedAt` IS NULL",
-        )
-        .bind(now_ms)
-        .bind(location_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(rows == 1)
+        super::merge::mysql_try_mark_merge_started(&self.pool, location_id, now_ms).await
     }
 
     async fn mark_merged(&self, location_id: &str, now_ms: i64) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE storage_locations SET `mergedAt` = ? WHERE id = ?")
-            .bind(now_ms)
-            .bind(location_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        super::merge::mysql_mark_merged(&self.pool, location_id, now_ms).await
     }
 
     async fn reset_merge_flags(&self, location_id: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE storage_locations SET `mergeStartedAt` = NULL, `mergedAt` = NULL WHERE id = ?",
-        )
-        .bind(location_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        super::merge::mysql_reset_merge_flags(&self.pool, location_id).await
     }
 
     async fn get_merge_state(&self, location_id: &str) -> Result<Option<MergeState>, sqlx::Error> {
-        sqlx::query_as::<_, MergeState>(
-            "SELECT `mergeStartedAt`, `mergedAt` FROM storage_locations WHERE id = ?",
-        )
-        .bind(location_id)
-        .fetch_optional(&self.pool)
-        .await
+        super::merge::mysql_get_merge_state(&self.pool, location_id).await
     }
 
     async fn clear_stale_merge_claims(&self, cutoff_ms: i64) -> Result<u64, sqlx::Error> {
-        let rows = sqlx::query(
-            "UPDATE storage_locations SET `mergeStartedAt` = NULL \
-             WHERE `mergeStartedAt` IS NOT NULL \
-               AND `mergedAt` IS NULL \
-               AND `mergeStartedAt` < ?",
-        )
-        .bind(cutoff_ms)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(rows)
+        super::merge::mysql_clear_stale_merge_claims(&self.pool, cutoff_ms).await
     }
 
     async fn find_stale_uploads(

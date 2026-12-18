@@ -124,6 +124,15 @@ pub struct AppConfig {
     /// profile, whose upload addresses live until finalize or the reaper
     /// removes them, as upstream's do. Not an upstream knob.
     pub upload_ttl: std::time::Duration,
+    /// How long a download address keeps working after the lookup that
+    /// handed it out, in the `eventemper` profile (`DOWNLOAD_TTL_SECONDS`,
+    /// default 3600, at least 1). Each lookup mints its own address, a
+    /// database-backed grant (`download_grants`), so the bound holds
+    /// across restarts and replicas; saving again or removing the entry
+    /// ends its addresses at once (Eventemper spec, `TransferAddresses`).
+    /// No effect in the `github` profile, whose download address names
+    /// the entry id, as upstream's does. Not an upstream knob.
+    pub download_ttl: std::time::Duration,
     pub storage: StorageConfig,
     pub database: DbConfig,
 }
@@ -180,7 +189,8 @@ impl AppConfig {
             )?,
             proxy_max_request_body_bytes: parse_proxy_max_body()?,
             forgejo_cache_secret: env::optional_secret("FORGEJO_CACHE_SECRET"),
-            upload_ttl: parse_upload_ttl()?,
+            upload_ttl: parse_ttl("UPLOAD_TTL_SECONDS", DEFAULT_UPLOAD_TTL_SECONDS)?,
+            download_ttl: parse_ttl("DOWNLOAD_TTL_SECONDS", DEFAULT_DOWNLOAD_TTL_SECONDS)?,
             storage: StorageConfig::from_env()?,
             database: DbConfig::from_env()?,
         };
@@ -253,19 +263,23 @@ fn optional_positive_u32(var: &'static str, zero_reason: &str) -> Result<Option<
     }
 }
 
-/// Reads `UPLOAD_TTL_SECONDS` (default 3600). `0` is rejected: every
-/// upload address would be dead on arrival.
-fn parse_upload_ttl() -> Result<std::time::Duration, ConfigError> {
+/// Reads a transfer-address lifetime in seconds (`UPLOAD_TTL_SECONDS`,
+/// `DOWNLOAD_TTL_SECONDS`), `default` when unset. `0` is rejected: every
+/// address would be dead on arrival.
+fn parse_ttl(var: &'static str, default: u32) -> Result<std::time::Duration, ConfigError> {
     let secs = optional_positive_u32(
-        "UPLOAD_TTL_SECONDS",
-        "must be at least 1 (unset it for the 3600-second default)",
+        var,
+        &format!("must be at least 1 (unset it for the {default}-second default)"),
     )?
-    .unwrap_or(DEFAULT_UPLOAD_TTL_SECONDS);
+    .unwrap_or(default);
     Ok(std::time::Duration::from_secs(u64::from(secs)))
 }
 
 /// Default for `UPLOAD_TTL_SECONDS`.
 pub const DEFAULT_UPLOAD_TTL_SECONDS: u32 = 3600;
+
+/// Default for `DOWNLOAD_TTL_SECONDS`.
+pub const DEFAULT_DOWNLOAD_TTL_SECONDS: u32 = 3600;
 
 fn parse_port() -> Result<u16, ConfigError> {
     // PORT has a typed default; reuse env::optional's empty-as-missing rule,

@@ -34,10 +34,12 @@
 //!
 //! # Transfer addresses
 //!
-//! `archiveLocation` is the same no-credential address
-//! `GetCacheEntryDownloadURL` answers, `<API_BASE_URL>/download/<entry
-//! id>`, the entry id a UUID v4 (122 random bits), served as
-//! `application/octet-stream` (`routes::blob`). `cacheId` stays a
+//! `archiveLocation` is the same kind of no-credential address
+//! `GetCacheEntryDownloadURL` answers, `<API_BASE_URL>/download/<grant>`:
+//! a download grant minted for this lookup (128 random bits), working
+//! for `DOWNLOAD_TTL_SECONDS` and ended at once by a save-again or the
+//! entry's removal, served as `application/octet-stream`
+//! (`routes::blob`). `cacheId` stays a
 //! positive integer (the forge's path matcher requires one, spec
 //! `ForgeMediatesCacheCalls`); it is not a credential: chunks reach the
 //! service only through the forge with the cache token, and the id
