@@ -202,6 +202,7 @@ Neither is an upstream knob; both work in every profile.
 | `TRANSFER_PORT` | unset | Port of a second listener that serves only the transfer paths (upload `PUT /devstoreaccount1/upload/<id>` and `/upload/<id>`, download `GET /download/<id>`, which is also the first version's `archiveLocation`) plus `/health`. The protocol listener on `PORT` then answers those paths `404` and serves everything else (twirp, `_apis/artifactcache`, management, `/health`, `/metrics`); the transfer listener answers every other path `404` and proxies nothing (in the `github` profile the protocol listener still proxies the paths it does not serve, the transfer paths excepted). Must differ from `PORT`. |
 | `TLS_CERT_FILE` | unset | PEM certificate chain, leaf first. Set together with `TLS_KEY_FILE`, or neither; one alone fails startup. |
 | `TLS_KEY_FILE` | unset | PEM private key of the leaf (PKCS#8, PKCS#1 or SEC1). |
+| `TLS_RELOAD_SECONDS` | `3600` | How often both TLS files are read again, so a certificate renewed in place is served without a restart. `0` reads them only at startup. Set without the TLS files it fails startup. |
 
 Transfer addresses are always built on `API_BASE_URL`, so with
 `TRANSFER_PORT` set it must name the transfer listener as clients reach
@@ -211,10 +212,16 @@ it (e.g. `https://cache.example:8444` with `PORT=8443`,
 (TLS 1.2 and 1.3 on rustls's `aws-lc-rs` provider, ALPN `h2` and
 `http/1.1`), and `API_BASE_URL` must then be `https`, loopback hosts
 included; an `http` one fails startup naming `API_BASE_URL`. The files are
-read once, at startup, before the database is opened or a port is
+first read at startup, before the database is opened or a port is
 bound: an unreadable file, one holding no certificate or key, or a key
 that does not belong to the leaf certificate fails startup naming the
-variable. Rotating the certificate takes a restart. A shutdown signal
+variable. After that they are read again every `TLS_RELOAD_SECONDS`
+(as cert-manager or a similar tool renews them in place), and a pair
+that loads is served to new connections on every listener; connections
+already open keep theirs. A reread that fails (a half-written file, a
+key that no longer pairs) keeps the pair being served and logs a
+warning naming the variable, the file and the reason; the next reread
+tries again. A shutdown signal
 stops both listeners together and waits for their in-flight requests.
 
 The three `CLEANUP_*_SCHEDULE` knobs are cron expressions and default
