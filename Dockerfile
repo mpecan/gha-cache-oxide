@@ -34,7 +34,7 @@
 # and a tag edit can never silently build against a stale digest.
 #
 # Builder tag matches `rust-toolchain.toml` (1.100.1).
-FROM rust:1.100.1-alpine3.22@sha256:9a52186c6d74d6bd044a647fa5190ee9883b762e6b945f34be3c30abfdc3b94d AS chef
+FROM rust:1.100.1-alpine3.22@sha256:f7a4adc938a20534620b9dc4f109444e28f0f2e23e2ceb913411eeeb94f3e732 AS chef
 
 # musl-dev is the toolchain — the `rust:alpine` image already targets
 # x86_64-unknown-linux-musl, but the C runtime headers aren't on the
